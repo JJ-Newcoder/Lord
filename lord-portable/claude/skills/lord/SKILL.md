@@ -9,14 +9,11 @@ user-invocable: true
 
 > **v3.0 — Round7 Option-A backbone (Ref: ADR-145).** A supervised long-running
 > daemon (`com.lord.daemon` LaunchAgent) subscribes to the `slice_event` Postgres
-> channel via `src/infra/db/slice-events-listener.ts` and appends every event to
-> `~/.claude/skills/lord/state/<sess>.inbox.jsonl`. The orchestrator drains those
-> inboxes on each operator turn — see "Inbox-drain protocol" below. The cron
-> classifier substrate (`lord-tick.sh` + `CronCreate` + `lord-tmux.sh
-> classify/poll/poll-target/watch`) was retired in ROUND7-005; lifecycle
-> observation now flows exclusively through `slice_events` and the daemon kills
-> a pane unconditionally on terminal `STATUS_CHANGED` (DONE / PARTIAL / FAILED
-> / BLOCKED).
+> channel and appends every event to `~/.claude/skills/lord/state/<sess>.inbox.jsonl`.
+> The orchestrator drains those inboxes on each operator turn. Substrate, pane
+> lifecycle emission, slice lifecycle hooks, and daemon supervision details live
+> in the sibling `ARCHITECTURE.md` — this file carries the boot ritual, operator
+> protocol, and stop conditions only.
 
 ## Single source of truth (binding)
 
@@ -33,18 +30,8 @@ user-invocable: true
 
 When this SKILL.md disagrees with any of the above, the SKILL.md is wrong — fix it, do not work around it.
 
-## Substrate
-
-- **Slice-loop** (ADR-143) is the lifecycle ledger. Tables `slices` + `slice_events` (migration 0078). Body files at `.cortex-slices/<SLUG>.md`. CLIs at `scripts/slice-{plan,claim,close,auto,list,session-list,payload-set}.ts`.
-- **Protected-path classifier** runs inside `slice-plan.ts` via `scripts/_slice-classifier.ts`, reading the canonical manifest at `docs/Governance/protected-paths.json`. /lord calls `slice-plan`; it does not invoke the classifier directly.
-- **Tmux** is the durable session host. Survives terminal close, SSH disconnect, Mac sleep.
-- **Kitty / VS Code / Terminal.app** is the viewer. Operator attaches via `tmux attach -t <session>`.
-- **Drivers** under `~/.claude/skills/lord/scripts/`:
-  - `lord-tmux.sh` — `start | start-here | start-plan | start-slice | resume | list | capture | capture-target | set-title | send | answer | exit | attach | kill`. (Capture/regex-classify subcommands `poll`, `poll-target`, `watch` retired in ROUND7-005; pane state derives from `slice_events` instead.)
-  - `lord-slice-spawn.sh` — wraps `slice-plan.ts` with sensible defaults; passes `--paths` / `--adr-ref` / `--intent` / `--risk` through verbatim.
-  - `lord-daemon.ts` — long-running supervised drainer for `slice_event` (ADR-145). Routes events to per-session inboxes and `tmux kill-pane` on terminal `STATUS_CHANGED`.
-  - `state/<sess>.json` — per-session manifest (deps + slice slugs + tmux targets + UI stage).
-  - `state/<sess>.inbox.jsonl` — daemon-write, orchestrator-read-and-truncate event ledger.
+For the substrate map (slice-loop tables, classifier, tmux, drivers under
+`~/.claude/skills/lord/scripts/`), see `ARCHITECTURE.md` § Substrate.
 
 ## Boot ritual — slice-first session creation
 
@@ -86,61 +73,15 @@ When the operator says `/lord <directive>` (or equivalent: "spawn three sessions
    `<host>:<win>` is the operator's currently-attached session and window (resolve via `tmux display-message -p '#S:#I'` from the orchestrator pane). `start-here` splits panes inside that window, runs `claude --permission-mode plan` per slice, sets each pane's title to `<slug> · <slice-title>`, and emits `PANE <slug> <full-target>` lines for the manifest. It also enables `pane-border-status top` so titles render as headers.
 
    The manifest MUST record `tmux_target` per pane — `lord-daemon.ts` reads this field to issue `tmux kill-pane -t <target>` when the slice closes.
-
-   **Legacy fallback** — `start-slice <sess> <slug1>...` (creates a detached session at `<sess>:0`). Use only when the operator explicitly asks for an isolated session; default is `start-here`.
-6. **Open a viewer.** When `start-here` was used, panes are already in the operator's attached window — no separate viewer needed. Skip step 6. When `start-slice` was used (legacy), run:
+6. **Open a viewer** (only when not using `start-here`). Run:
    ```bash
    ~/.claude/skills/lord/scripts/lord-open-viewer.sh <sess>
    ```
-   The helper resolves a viewer host in this order:
-   - **VS Code if running (default for this operator)** — focuses the existing VS Code window, opens a new integrated terminal (`cmd+shift+` `` ` ``), types `tmux attach -t <sess>`, presses Enter. The viewer lands in the same VS Code window the operator is already using, not a separate app.
-   - Terminal.app fallback if VS Code is not running.
-   - iTerm.app fallback if Terminal.app is unavailable.
+   The helper resolves a viewer host in this order: VS Code if running (default for this operator), Terminal.app fallback, iTerm.app fallback. Do not substitute "tell the operator to attach manually". Helper non-zero → surface error plus `tmux attach -t <sess>` fallback only after the helper actually failed.
+7. **Confirm the daemon is loaded.** `launchctl print gui/$(id -u)/com.lord.daemon` must report `state = running`. If not, run `~/.claude/skills/lord/scripts/install-launchd.sh` before proceeding. There is no cron fallback in v3.0.
 
-   **Hard rules — do not relax:**
-   - Skipping this step is a /lord regression. Round5 hit this; it must not recur.
-   - Do not substitute "tell the operator to attach manually" — the helper opens the viewer; the operator's job is to read it, not to wire it.
-   - Do not open Terminal.app when VS Code is running — operator works inside VS Code; viewer must land there.
-   - The helper is idempotent enough; re-invocation on the same session may stack a second integrated terminal, which is acceptable. Opening zero viewers is not.
-
-   If the helper exits non-zero, surface the error and the manual fallback (`tmux attach -t <sess>`) — but only after the helper has actually been invoked and has actually failed.
-7. **Confirm the daemon is loaded.** Lifecycle observation depends on `lord-daemon.ts` being live — `launchctl print gui/$(id -u)/com.lord.daemon` must report `state = running`. If not, run `~/.claude/skills/lord/scripts/install-launchd.sh` before proceeding. There is no cron fallback in v3.0.
-
-## Pane lifecycle emission — two-rail contract (v3.1, ROUND7-004)
-
-Every pane spawned by `start-here` emits its lifecycle into `slice_events` along **two independent rails**. The rails are redundant by design: cooperation is fast and rich, coercion is dumb and unconditional. Either alone is insufficient; together they close the observation gap that the legacy `lord-tick.sh` regex classifier left open.
-
-### Rail 1 — cooperative (directive-driven)
-
-`start-here` injects a binding directive paragraph at the top of every Next-prompt body before piping it into the spawned `claude` process. The directive obliges the spawned session to:
-
-- emit `COMMIT_LANDED` (via `npx tsx scripts/slice-event.ts --slug "$SLICE_SLUG" --type COMMIT_LANDED --payload-json '{"commit_sha":"...","commit_subject":"..."}'`) immediately after every `git commit` it lands inside the slice;
-- halt at `ExitPlanMode` and wait for the operator's Approve / Refine / Reject verdict surfaced by /lord — silence is not assent.
-
-The directive is prepended in-script (`lord-tmux.sh` → `start-here`) so the spawned session receives it as its first user message above its slice-specific prompt; it is not optional and not paraphrasable.
-
-### Rail 2 — coerced (Stop hook)
-
-`start-here` invokes claude with `--settings ~/.claude/skills/lord/state/spawned-settings.json --permission-mode plan`. That settings file declares a `Stop` hook (`type: command`) that runs unconditionally when the spawned claude finishes a turn:
-
-```bash
-cd "$REPO" && DATABASE_URL=... npx tsx scripts/slice-event.ts \
-  --slug "$SLICE_SLUG" --type WORK_IDLE \
-  --payload-json '{"pane_id":"<TMUX_PANE>","idle_seconds":1}'
-```
-
-`SLICE_SLUG` and `REPO` are `export`ed into the pane shell by the spawn shim before claude launches; `TMUX_PANE` is set by tmux itself for any process running inside a pane. The hook subprocess inherits all three. Because the harness — not claude — fires Stop hooks, this rail still emits even when claude refuses to cooperate, runs out of context, or crashes mid-turn.
-
-### Why both
-
-| Failure mode | Rail 1 alone | Rail 2 alone | Both |
-|---|---|---|---|
-| Claude ignores directive | silent | WORK_IDLE only | WORK_IDLE keeps daemon live |
-| Commit without /exit | COMMIT_LANDED | silent until next turn-end | COMMIT_LANDED arrives in real time |
-| Claude crashes mid-plan | silent | WORK_IDLE on harness shutdown | partial signal preserved |
-| Operator kills pane externally | silent | silent (hook never fires) | silent — accepted; daemon timeouts cover this |
-
-The two-rail contract is the sole source of truth for pane lifecycle. The cron-driven regex classifier (`lord-tick.sh` + `lord-tmux.sh classify/poll/poll-target/watch`) was deleted in ROUND7-005; do not reintroduce it.
+For the two-rail (cooperative directive + coerced Stop hook) emission contract
+that every spawned pane honours, see `ARCHITECTURE.md` § Pane lifecycle emission.
 
 ## Manifest stage ↔ slice status mapping
 
@@ -175,7 +116,7 @@ The corrective directive should:
 
 ## Drift correction (mid-execution)
 
-A pane in stage `executing` may drift — touch paths outside its slice's declared scope, attempt edits to forbidden domains, or wander into out-of-scope ADR authoring. Drift surfaces via `DRIFT_DETECTED` events on the inbox (emitted by the spawned pane's own scope check; see ADR-145). On a drift event:
+A pane in stage `executing` may drift — touch paths outside its slice's declared scope, attempt edits to forbidden domains, or wander into out-of-scope ADR authoring. Drift surfaces via `DRIFT_DETECTED` events on the inbox. On a drift event:
 
 1. `tmux send-keys -t <pane.tmux_target> Escape` — interrupt the in-flight tool turn.
 2. Wait 1 s, then deliver a corrective directive via `lord-tmux.sh send <target> "<directive>"` citing slug + violated section.
@@ -191,95 +132,21 @@ A pane that has not emitted any inbox event (`WORK_IDLE`, `COMMIT_LANDED`, `STAT
 
 ## Soft-harness hooks (round8, ROUND8-002)
 
-Beyond the Stop coerced rail (round7-004), `state/spawned-settings.json` registers three observation-only hooks the harness fires on every spawned pane. None block the pane — failures are swallowed.
+Beyond the Stop coerced rail, `state/spawned-settings.json` registers three observation-only hooks the harness fires on every spawned pane. None block the pane — failures are swallowed.
 
 | Hook script | Event / matcher | Role |
 |---|---|---|
-| `scripts/hook-db-canary.sh` | `SessionStart` (startup\|resume\|clear) | Inspects `$REPO/.env` for duplicate `DATABASE_URL=` keys or drift from the lord-canonical `postgresql://excelerator:excelerator_dev@127.0.0.1:15432/excelerator`. On warning, emits `additionalContext` so the pane sees a one-shot heads-up; otherwise silent. |
-| `scripts/hook-context-loader.sh` | `SessionStart` (startup\|resume\|clear) | Reads `.cortex-slices/$SLICE_SLUG.md`, scans the body for `ADR-NNN` references, and concatenates the slice prose plus matching `docs/adr/NNN-*.md` heads into `additionalContext`, capped at 8 KB. |
+| `scripts/hook-db-canary.sh` | `SessionStart` (startup\|resume\|clear) | Inspects `$REPO/.env` for duplicate `DATABASE_URL=` keys or drift from the lord-canonical `postgresql://excelerator:excelerator_dev@127.0.0.1:15432/excelerator`. On warning, emits `additionalContext`; otherwise silent. |
+| `scripts/hook-context-loader.sh` | `SessionStart` (startup\|resume\|clear) | Reads `.cortex-slices/$SLICE_SLUG.md`, scans the body for `ADR-NNN` references, concatenates slice prose + matching `docs/adr/NNN-*.md` heads into `additionalContext`, capped at 8 KB. |
 | `scripts/hook-commit-observer.sh` | `PostToolUse` (matcher `Bash`) | Pattern-matches `git commit` (skipping `--dry-run`); on a fresh `HEAD`, invokes `scripts/slice-event.ts --type COMMIT_LANDED` with `{commit_sha, commit_subject, refs}`. Dedupes via `state/.commit-observer.<slug>.sha`. |
 
-All three honour `SLICE_SLUG` and `REPO` exported by the spawn shim and inherit `DATABASE_URL` (default falls back to the canonical lord URL).
+All three honour `SLICE_SLUG` and `REPO` exported by the spawn shim and inherit `DATABASE_URL`.
 
-## Slice lifecycle hooks (event-driven)
-
-The orchestrator advances slice state during inbox drain. Triggers are inbox events, not cron ticks:
-
-| Inbox event / operator action | Slice CLI invoked / orchestrator side-effect |
-|---|---|
-| Operator chose Approve in `AskUserQuestion` (after `PLAN_PRESENTED`) | `tmux send-keys -t <target> "1" Enter`; manifest stage→`plan_approved` |
-| `STATUS_CHANGED → IN_PROGRESS` (slice-claim ran inside the pane) | manifest stage→`executing` |
-| `STATUS_CHANGED → DONE / PARTIAL / FAILED / BLOCKED` | `lord-daemon` issues `tmux kill-pane -t <target>` automatically; orchestrator marks manifest stage→`done` |
-| Operator chose Reject pre-claim | `slice-payload-set` rejection note; **no `slice-close` call** (slice stays TODO; never claimed) |
-| Operator chose Reject post-claim | `slice-close --slug <slug> --blocker "rejected by operator"` (status → BLOCKED) |
-| `DRIFT_DETECTED` | `slice-payload-set --slug <slug> --json '{"drift_log":[...]}'` |
-| Refine in `AskUserQuestion` | `slice-payload-set --slug <slug> --json '{"refinement_log":[...]}'` |
-
-`slice-close` has flags `--blocker REASON` and `--force-status DONE|PARTIAL|FAILED`. There is **no `--verdict` flag** and no CLI path to status `SKIPPED`. Do not invent flags.
-
-## Daemon supervision & inbox-drain protocol (v3.0, binding)
-
-The supervised daemon + per-session inbox is the **sole** transport for pane
-lifecycle in v3.0. There is no cron-tick fallback; if the daemon is not
-loaded, /lord is non-operational until it is.
-
-### Components
-
-| Component | Path | Role |
-|---|---|---|
-| LaunchAgent plist | `~/Library/LaunchAgents/com.lord.daemon.plist` (rendered from `~/.claude/skills/lord/com.lord.daemon.plist`) | Supervises the daemon; `KeepAlive=true`, `RunAtLoad=true`, throttled restart 5 s. |
-| Daemon | `~/.claude/skills/lord/scripts/lord-daemon.ts` | Long-running Node process. Imports the listener lib, subscribes to `slice_event`, resolves session + pane by manifest scan, appends to inbox JSONL, and issues `tmux kill-pane -t <pane.tmux_target>` on terminal `STATUS_CHANGED` (DONE / PARTIAL / FAILED / BLOCKED). |
-| Listener lib | `src/infra/db/slice-events-listener.ts` (project repo, ROUND7-002) | Raw `pg.Client` LISTEN/NOTIFY consumer; async iterator + reconnect. Override path via `LORD_LISTENER_LIB`. |
-| Per-session inbox | `~/.claude/skills/lord/state/<sess>.inbox.jsonl` | Append-only ledger, one event per line. |
-| Stdout / stderr logs | `~/Library/Logs/lord-daemon.log` / `lord-daemon.err.log` | One line per drained event for tail-debugging. |
-
-### Install / uninstall
-
-```bash
-~/.claude/skills/lord/scripts/install-launchd.sh    # bootstrap (idempotent)
-~/.claude/skills/lord/scripts/uninstall-launchd.sh  # bootout + remove plist
-launchctl print gui/$(id -u)/com.lord.daemon        # status
-```
-
-The install script renders `__HOME__` in the plist template, calls
-`launchctl bootout` if a prior agent is loaded, then `bootstrap` + `kickstart`.
-
-### Inbox line shape (binding)
-
-```json
-{"ts":"<iso>","event_type":"<ADR-145 type>","slug":"<slice-slug>","to_status":"<status|null>","payload":{...},"event_id":<int>}
-```
-
-Event-type vocabulary is owned by ADR-145 (`CREATED`, `STATUS_CHANGED`,
-`PLAN_PRESENTED`, `OPERATOR_DECISION`, `WORK_STARTED`, `COMMIT_LANDED`,
-`DRIFT_DETECTED`, `WORK_IDLE`). The daemon does not interpret types — it only
-routes by slug → session.
-
-### Session resolution
-
-The daemon scans every `~/.claude/skills/lord/state/*.json` manifest and writes
-to the inbox of the manifest whose `panes[*].slice_slug` matches the event's
-slug. Events whose slug is not claimed by any manifest are logged and dropped.
-
-### Inbox-drain protocol (binding)
-
-On every operator turn that touches /lord:
-
-1. **Read** the active session's inbox: `~/.claude/skills/lord/state/<sess>.inbox.jsonl`. Each line is one ADR-145 event in the shape above.
-2. **Process** lines in order. For each event type, take the operator-surface action defined by ADR-145:
-   - `PLAN_PRESENTED` → fetch latest plan (`ls -lt ~/.claude/plans/ | head -3`), compare against `.cortex-slices/<slug>.md` (Goal / Scope / Done when), surface an `AskUserQuestion` with first-class options Approve(1) / Refine(4) / Reject(3). Apply the keystroke + slice-CLI side-effects from "Operator surface" above.
-   - `OPERATOR_DECISION` → if the payload's decision is **resolved** (operator already chose via this orchestrator), log only. If the decision is **unresolved** — emitted by a sibling pane awaiting a board-class verdict from the operator — surface it immediately via `AskUserQuestion`, presenting the slug, the question text from `payload.question`, and the offered options from `payload.options`. Record the operator's choice with `slice-payload-set --slug <slug> --json '{"operator_decision":{"event_id":<id>,"choice":"<text>","ts":"<iso>"}}'`.
-   - `DRIFT_DETECTED` → surface drift evidence (slug + violated section + offending path); apply the Drift-correction protocol above.
-   - `WORK_IDLE` → update last-activity timestamp; apply STUCK detection if the gap exceeds 300 s.
-   - `STATUS_CHANGED` → update `manifest.panes.<i>.stage` per the mapping above. Terminal statuses (DONE / PARTIAL / FAILED / BLOCKED) trigger the daemon's `tmux kill-pane` automatically — no orchestrator action needed beyond manifest write. When every pane in the manifest reaches terminal, emit the per-pane summary (commit hashes + final status) to the operator.
-   - `CREATED`, `WORK_STARTED`, `COMMIT_LANDED` → log only.
-3. **Truncate** processed lines once every line above the high-water mark has been handled (`: > <sess>.inbox.jsonl` or rewrite tail). Keep unhandled lines for the next turn.
-4. **Never** write to the inbox from the orchestrator — it is daemon-write, orchestrator-read-and-truncate.
-
-The daemon is append-only and crash-safe; the inbox survives orchestrator
-restarts. If `launchctl print gui/$(id -u)/com.lord.daemon` exits non-zero,
-/lord must surface the missing daemon to the operator and refuse further
-lifecycle action — there is no cron fallback in v3.0.
+For the lifecycle-hook table that maps inbox events → slice CLI calls, see
+`ARCHITECTURE.md` § Slice lifecycle hooks. For daemon supervision, install
+scripts, inbox line shape, session resolution, and the inbox-drain protocol,
+see `ARCHITECTURE.md` § Daemon supervision & inbox-drain protocol — that is
+the binding source.
 
 ## Hard boundaries (binding)
 
@@ -294,11 +161,9 @@ lifecycle action — there is no cron fallback in v3.0.
 
 ## End-of-round handoff (binding, v3.2)
 
-Every spawned tmux pane is an **agent branch** anchored to a slice. The slice_events ledger plus `slice.status` plus the manifest fully reconstruct each branch's lifecycle, but the orchestrator must **emit a handoff record** at round close so the multi-session work is documented and auditable beyond the DB.
+Every spawned tmux pane is an **agent branch** anchored to a slice. The slice_events ledger plus `slice.status` plus the manifest fully reconstruct each branch's lifecycle, but the orchestrator must **emit a handoff record** at round close.
 
-### Protocol
-
-When `lord-tick.sh` (or its event-driven successor in `lord-daemon`) emits `ALL_DONE <round>`, the orchestrator runs:
+When the event-driven `lord-daemon` observes that every pane in a manifest has reached terminal status (the binding source for `ALL_DONE <round>`), the orchestrator runs:
 
 ```bash
 ~/.claude/skills/lord/scripts/lord-handoff.sh <round>
@@ -311,20 +176,10 @@ This writes `~/.claude/skills/lord/handoffs/<round>-<UTC-iso>.md` with:
    - `[-]` PARTIAL — `slice.status = PARTIAL` with no commits, or `BLOCKED` / `FAILED` / `SKIPPED`.
    - `[ ]` OPEN — `slice.status ∈ {TODO, IN_PROGRESS}` or no row.
 2. **Per-pane telemetry** — events count, commits count, `FILE_LOCK_ACQUIRED` / `FILE_LOCK_DENIED` counts, start/end timestamps.
-3. **Commits landed** — two rails:
-   - **Primary**: `COMMIT_LANDED` slice_events with `payload.commit_sha` (binding from round7-004 onward; pre-r7-004 rounds may show empty here).
-   - **Fallback**: `git log --grep="<ROUND>-"` for commits whose subject mentions the round prefix.
+3. **Commits landed** — two rails: primary `COMMIT_LANDED` slice_events with `payload.commit_sha`; fallback `git log --grep="<ROUND>-"`.
 4. **Aggregate** — total / DONE / PARTIAL / OPEN counts plus completion percentage.
 
-The handoff document is the **per-round audit deliverable**. It survives the manifest, the inbox file, and the tmux session.
-
-### Why this is binding
-
-Without the handoff step, multi-session work scatters across (a) git history, (b) the `slice_events` table, (c) the manifest JSON, and (d) the inbox JSONL. Operators trying to verify "did /lord actually do work this round?" had no single document. The handoff joins these signals into one auditable record per round.
-
-### Skipped or aborted rounds
-
-If a round is killed before `ALL_DONE` (operator says "stop", session crashes, etc.), the orchestrator runs `lord-handoff.sh <round>` anyway on the next `/lord` invocation. The completion percentages reflect partial state; that's the point.
+If a round is killed before terminal (operator says "stop", session crashes, etc.), run `lord-handoff.sh <round>` anyway on the next `/lord` invocation. Completion percentages reflect partial state; that is the point.
 
 ## Stop conditions
 
@@ -338,5 +193,5 @@ If a round is killed before `ALL_DONE` (operator says "stop", session crashes, e
 - **Lifecycle audit** — every session has a DB row; failures are queryable.
 - **Pre-flight governance** — the protected-path classifier runs before the session spawns, not after wasted work.
 - **Resumable** — if a session dies (Mac shutdown, network glitch), the slice is in the ledger; `slice-claim` re-acquires.
-- **Composable** — slices chain via `depends_on` in both the slice ledger and /lord's manifest. Operator's "G first, then H and I" preference becomes data, not prose.
+- **Composable** — slices chain via `depends_on` in both the slice ledger and /lord's manifest.
 - **Auditable refinements + drift** — every Refine and drift event is recorded in the slice's CREATED-event payload via `slice-payload-set`. The audit lives next to the work.

@@ -1,33 +1,32 @@
 #!/usr/bin/env bash
-# /lord v2.7 — tmux orchestrator. Adds `start-here` (splits into an existing
-# host window with pane titles) plus target-aware `poll-target`/`capture-target`
-# so the manifest can record arbitrary `<sess>:<win>.<pane>` addresses instead of
-# the legacy `<sess>:0.<idx>` assumption. Older subcommands kept verbatim.
+# /lord v3.x — tmux orchestrator. Substrate-cleanup pruned (ROUND11-001):
+# removed pre-v2.7 subcommands (start, start-plan, start-slice, resume, list,
+# capture) and the legacy classify() helper. Lifecycle observation flows
+# exclusively through slice_events (ADR-145) → lord-daemon → per-session inbox.
 set -uo pipefail
 
-cmd="${1:?usage: lord-tmux.sh <cmd> ...}"; shift
+usage() {
+  cat <<'USAGE'
+usage: lord-tmux.sh <cmd> ...
 
-# Pane-state classification was retired in ROUND7-005 alongside lord-tick.sh.
-# Lifecycle observation now flows through slice_events (ADR-145) → lord-daemon →
-# per-session inbox; tmux capture-pane regex is no longer a source of truth.
+Commands:
+  start-here <host:win> <slug1> [slug2...]   spawn one claude plan-mode pane per slice into an existing window
+  poll-target <target>                        (reserved — pane state derives from slice_events; see ARCHITECTURE.md)
+  capture-target <target>                     dump last 200 lines of a pane
+  set-title <target> <title>                  set a pane title
+  send <target|sess> [idx] <msg>              atomic paste-buffer delivery into a pane
+  answer <sess> <idx> <key>                   single-keystroke answer (1/2/3/4)
+  exit <sess> <idx>                           send /exit to a pane
+  attach <sess>                               tmux attach to a session
+  kill <sess>                                 tmux kill-session
+USAGE
+}
+
+cmd="${1:-}"
+if [[ -z "$cmd" ]]; then usage; exit 0; fi
+shift
 
 case "$cmd" in
-  start)
-    sess="${1:?need session name}"; shift
-    [[ $# -ge 1 ]] || { echo "need at least one prompt file"; exit 2; }
-    tmux has-session -t "$sess" 2>/dev/null && { echo "session $sess exists"; exit 1; }
-    first="$1"; shift
-    tmux new-session -d -s "$sess" -n claude
-    tmux send-keys -t "$sess:0.0" "claude \"\$(cat $first)\"" Enter
-    idx=1
-    for pf in "$@"; do
-      tmux split-window -t "$sess:0" -h
-      tmux send-keys -t "$sess:0.$idx" "claude \"\$(cat $pf)\"" Enter
-      idx=$((idx+1))
-    done
-    tmux select-layout -t "$sess:0" tiled
-    tmux list-panes -t "$sess:0" -F '#{pane_index}: #{pane_id}'
-    ;;
   start-here)
     # Spawn one claude plan-mode pane per slice slug, splitting INSIDE an
     # existing tmux window (typically the operator's attached window) instead
@@ -108,79 +107,9 @@ DIR
     tmux set-option -t "${target%%:*}" pane-border-format ' #[fg=brightyellow,bold]#{pane_title} ' >/dev/null 2>&1 || true
     tmux select-pane -t "$target" -T "$title"
     ;;
-  start-slice)
-    # Spawn one claude pane per slice slug. Each pane runs the slice's
-    # "## Next prompt" section as the launch directive in plan mode.
-    sess="${1:?need session name}"; shift
-    [[ $# -ge 1 ]] || { echo "need at least one slug"; exit 2; }
-    tmux has-session -t "$sess" 2>/dev/null && { echo "session $sess exists"; exit 1; }
-    REPO=/Users/jonasjakstas/Desktop/Serverio/Excelerator
-    extract_next_prompt() {
-      # Print everything after "## Next prompt" until EOF or next "## " heading.
-      awk '/^## Next prompt$/{flag=1;next} /^## /{flag=0} flag' "$1"
-    }
-    first_slug="$1"; shift
-    first_body="$REPO/.cortex-slices/${first_slug}.md"
-    [[ -f "$first_body" ]] || { echo "missing body: $first_body"; exit 2; }
-    first_prompt="$(extract_next_prompt "$first_body")"
-    [[ -z "$first_prompt" ]] && { echo "$first_slug: no '## Next prompt' section"; exit 2; }
-    tmp1=$(mktemp -t lord-slice-${first_slug})
-    printf '%s\n' "$first_prompt" > "$tmp1"
-    tmux new-session -d -s "$sess" -n claude
-    tmux send-keys -t "$sess:0.0" "claude --permission-mode plan \"\$(cat $tmp1)\"" Enter
-    idx=1
-    for slug in "$@"; do
-      body="$REPO/.cortex-slices/${slug}.md"
-      [[ -f "$body" ]] || { echo "missing body: $body — skipping"; continue; }
-      prompt="$(extract_next_prompt "$body")"
-      [[ -z "$prompt" ]] && { echo "$slug: no Next prompt section — skipping"; continue; }
-      tmpf=$(mktemp -t lord-slice-${slug})
-      printf '%s\n' "$prompt" > "$tmpf"
-      tmux split-window -t "$sess:0" -h
-      tmux send-keys -t "$sess:0.$idx" "claude --permission-mode plan \"\$(cat $tmpf)\"" Enter
-      idx=$((idx+1))
-    done
-    tmux select-layout -t "$sess:0" tiled
-    tmux list-panes -t "$sess:0" -F '#{pane_index}: #{pane_id}'
-    ;;
-  start-plan)
-    sess="${1:?need session name}"; shift
-    [[ $# -ge 1 ]] || { echo "need at least one prompt file"; exit 2; }
-    tmux has-session -t "$sess" 2>/dev/null && { echo "session $sess exists"; exit 1; }
-    first="$1"; shift
-    tmux new-session -d -s "$sess" -n claude
-    tmux send-keys -t "$sess:0.0" "claude --permission-mode plan \"\$(cat $first)\"" Enter
-    idx=1
-    for pf in "$@"; do
-      tmux split-window -t "$sess:0" -h
-      tmux send-keys -t "$sess:0.$idx" "claude --permission-mode plan \"\$(cat $pf)\"" Enter
-      idx=$((idx+1))
-    done
-    tmux select-layout -t "$sess:0" tiled
-    tmux list-panes -t "$sess:0" -F '#{pane_index}: #{pane_id}'
-    ;;
-  resume)
-    sess="${1:?need session name}"; shift
-    [[ $# -ge 1 ]] || { echo "need at least one session-id"; exit 2; }
-    tmux has-session -t "$sess" 2>/dev/null && { echo "session $sess exists; kill first"; exit 1; }
-    first="${1%%:*}"; shift
-    tmux new-session -d -s "$sess" -n claude
-    tmux send-keys -t "$sess:0.0" "claude --resume $first" Enter
-    idx=1
-    for spec in "$@"; do
-      sid="${spec%%:*}"
-      tmux split-window -t "$sess:0" -h
-      tmux send-keys -t "$sess:0.$idx" "claude --resume $sid" Enter
-      idx=$((idx+1))
-    done
-    tmux select-layout -t "$sess:0" tiled
-    tmux list-panes -t "$sess:0" -F '#{pane_index}: #{pane_id}'
-    ;;
-  list)    tmux list-panes -t "${1:?}:0" -F '#{pane_index}: #{pane_id} (#{pane_width}x#{pane_height})' ;;
-  capture) tmux capture-pane -t "${1:?}:0.${2:?}" -p -S -200 ;;
   send)
     # Atomic delivery via tmux load-buffer + paste-buffer (bracketed-paste).
-    # v2.7+: first arg may be either a session name (legacy `send <sess> <idx> <msg>`,
+    # First arg may be either a session name (legacy `send <sess> <idx> <msg>`,
     # which addresses `<sess>:0.<idx>`) OR a full tmux target like `host:win.pane`
     # — when the first arg contains `:` we treat it as a full target and skip <idx>.
     if [[ "$1" == *:* ]]; then
@@ -219,5 +148,6 @@ DIR
     ;;
   attach)  tmux attach -t "${1:?}" ;;
   kill)    tmux kill-session -t "${1:?}" 2>/dev/null && echo "killed ${1}" ;;
-  *)       echo "unknown cmd: $cmd"; exit 2 ;;
+  -h|--help|help) usage ;;
+  *)       echo "unknown cmd: $cmd" >&2; usage >&2; exit 2 ;;
 esac
