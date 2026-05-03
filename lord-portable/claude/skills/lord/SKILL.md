@@ -292,6 +292,40 @@ lifecycle action — there is no cron fallback in v3.0.
 - /lord does not Approve a plan that drifts from its slice — it Refines until the plan matches the slice contract, or surfaces the divergence.
 - /lord may compose corrective directives autonomously **only** for mechanical issues (number collisions, file-path renames, sibling-session boundary clarifications). Substantive design changes always surface.
 
+## End-of-round handoff (binding, v3.2)
+
+Every spawned tmux pane is an **agent branch** anchored to a slice. The slice_events ledger plus `slice.status` plus the manifest fully reconstruct each branch's lifecycle, but the orchestrator must **emit a handoff record** at round close so the multi-session work is documented and auditable beyond the DB.
+
+### Protocol
+
+When `lord-tick.sh` (or its event-driven successor in `lord-daemon`) emits `ALL_DONE <round>`, the orchestrator runs:
+
+```bash
+~/.claude/skills/lord/scripts/lord-handoff.sh <round>
+```
+
+This writes `~/.claude/skills/lord/handoffs/<round>-<UTC-iso>.md` with:
+
+1. **Spawned sessions table** — per-slice row with a three-state completion checkbox:
+   - `[x]` DONE — `slice.status = DONE`, OR `PARTIAL` with ≥1 `COMMIT_LANDED` event recorded.
+   - `[-]` PARTIAL — `slice.status = PARTIAL` with no commits, or `BLOCKED` / `FAILED` / `SKIPPED`.
+   - `[ ]` OPEN — `slice.status ∈ {TODO, IN_PROGRESS}` or no row.
+2. **Per-pane telemetry** — events count, commits count, `FILE_LOCK_ACQUIRED` / `FILE_LOCK_DENIED` counts, start/end timestamps.
+3. **Commits landed** — two rails:
+   - **Primary**: `COMMIT_LANDED` slice_events with `payload.commit_sha` (binding from round7-004 onward; pre-r7-004 rounds may show empty here).
+   - **Fallback**: `git log --grep="<ROUND>-"` for commits whose subject mentions the round prefix.
+4. **Aggregate** — total / DONE / PARTIAL / OPEN counts plus completion percentage.
+
+The handoff document is the **per-round audit deliverable**. It survives the manifest, the inbox file, and the tmux session.
+
+### Why this is binding
+
+Without the handoff step, multi-session work scatters across (a) git history, (b) the `slice_events` table, (c) the manifest JSON, and (d) the inbox JSONL. Operators trying to verify "did /lord actually do work this round?" had no single document. The handoff joins these signals into one auditable record per round.
+
+### Skipped or aborted rounds
+
+If a round is killed before `ALL_DONE` (operator says "stop", session crashes, etc.), the orchestrator runs `lord-handoff.sh <round>` anyway on the next `/lord` invocation. The completion percentages reflect partial state; that's the point.
+
 ## Stop conditions
 
 - All tracked panes reach `done` AND corresponding slices are `DONE` / `PARTIAL` / `BLOCKED` / `FAILED` (or stay TODO with rejection payload note).

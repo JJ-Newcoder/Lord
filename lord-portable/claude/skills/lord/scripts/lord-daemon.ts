@@ -33,15 +33,15 @@ const LISTENER_LIB =
   );
 
 interface SliceEvent {
-  slug: string;
-  event_type: string;
-  to_status: string | null;
+  slug: string | null;
+  eventType: string;
+  toStatus: string | null;
   payload: Record<string, unknown> | null;
-  event_id: number | string;
+  eventId: number | string;
 }
 
 interface SliceEventsListener {
-  subscribe(): AsyncIterable<SliceEvent>;
+  events(): AsyncIterable<SliceEvent>;
   close(): Promise<void>;
 }
 
@@ -136,33 +136,37 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 
-  for await (const ev of listener.subscribe()) {
+  for await (const ev of listener.events()) {
+    if (!ev.slug) {
+      log(`skip event_id=${ev.eventId} — event carries no slug`);
+      continue;
+    }
     const resolved = await resolveSlug(ev.slug);
     if (!resolved) {
-      log(`skip event_id=${ev.event_id} slug=${ev.slug} — no manifest claims this slug`);
+      log(`skip event_id=${ev.eventId} slug=${ev.slug} — no manifest claims this slug`);
       continue;
     }
     const { session, pane } = resolved;
     const record = {
       ts: new Date().toISOString(),
-      event_type: ev.event_type,
+      event_type: ev.eventType,
       slug: ev.slug,
-      to_status: ev.to_status,
+      to_status: ev.toStatus,
       payload: ev.payload,
-      event_id: ev.event_id,
+      event_id: ev.eventId,
     };
     const line = JSON.stringify(record);
     await appendInbox(session, line);
-    log(`drained → ${session}.inbox.jsonl event_id=${ev.event_id} type=${ev.event_type} slug=${ev.slug}`);
+    log(`drained → ${session}.inbox.jsonl event_id=${ev.eventId} type=${ev.eventType} slug=${ev.slug}`);
 
     if (
-      ev.event_type === 'STATUS_CHANGED' &&
-      ev.to_status &&
-      TERMINAL_STATUSES.has(ev.to_status) &&
+      ev.eventType === 'STATUS_CHANGED' &&
+      ev.toStatus &&
+      TERMINAL_STATUSES.has(ev.toStatus) &&
       pane.tmux_target
     ) {
       await killPane(pane.tmux_target);
-      log(`killed pane ${pane.tmux_target} after STATUS_CHANGED→${ev.to_status} (slug=${ev.slug})`);
+      log(`killed pane ${pane.tmux_target} after STATUS_CHANGED→${ev.toStatus} (slug=${ev.slug})`);
     }
   }
 }
