@@ -1,0 +1,5 @@
+lord-portable/claude/skills/lord/state/*.json
+lord-portable/claude/skills/lord/state/*.history
+lord-portable/claude/skills/lord/state/*.inbox.jsonl
+lord-portable/claude/skills/lord/state/*.log
+lord-portable/claude/skills/lord/state/.commit-observer.*.sha
