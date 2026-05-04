@@ -10,7 +10,9 @@ usage() {
 usage: lord-tmux.sh <cmd> ...
 
 Commands:
-  start-here <host:win> <slug1> [slug2...]   spawn one claude plan-mode pane per slice into an existing window
+  start-here [--window <host:win>] <slug1> [slug2...]
+                                              spawn one claude plan-mode pane per slice. Default host:win is the
+                                              caller's currently-attached window (resolved from $TMUX_PANE).
   poll-target <target>                        (reserved — pane state derives from slice_events; see ARCHITECTURE.md)
   capture-target <target>                     dump last 200 lines of a pane
   set-title <target> <title>                  set a pane title
@@ -32,10 +34,31 @@ case "$cmd" in
     # existing tmux window (typically the operator's attached window) instead
     # of creating a new session. Sets per-pane titles and emits manifest lines.
     #
-    # Usage: lord-tmux.sh start-here <host-target> <slug1> [slug2...]
-    #   <host-target>: <session>:<window>  (e.g. jonasjakstas:2)
+    # Usage: lord-tmux.sh start-here [--window <host:win>] <slug1> [slug2...]
     # Output:  PANE <slug> <full-target>           (one per slice, stdout)
-    host="${1:?need host target like jonasjakstas:2}"; shift
+    #
+    # LORDFIX-003: <host:win> is resolved from the caller's $TMUX_PANE by
+    # default. The manual-resolution path was a recurring footgun — orchestrator
+    # panes spawned into stale windows the operator never saw. Override with
+    # --window <host:win> only when the caller is not already attached to the
+    # target window (e.g. a daemon driving panes from outside tmux).
+    host=""
+    _w_args=()
+    while (( $# )); do
+      case "$1" in
+        --window)   host="${2:?--window needs <host:win>}"; shift 2 ;;
+        --window=*) host="${1#--window=}"; shift ;;
+        *)          _w_args+=("$1"); shift ;;
+      esac
+    done
+    set -- "${_w_args[@]}"
+    if [[ -z "$host" ]]; then
+      [[ -n "${TMUX_PANE:-}" ]] || {
+        echo "start-here: not inside tmux (\$TMUX_PANE unset) and --window not given" >&2; exit 2; }
+      host="$(tmux display-message -t "$TMUX_PANE" -p '#S:#I')" || {
+        echo "start-here: failed to resolve attached window from \$TMUX_PANE" >&2; exit 1; }
+      echo "[lord-tmux start-here] auto-resolved window: $host (from \$TMUX_PANE)" >&2
+    fi
     [[ $# -ge 1 ]] || { echo "need at least one slug"; exit 2; }
     tmux has-session -t "${host%%:*}" 2>/dev/null || { echo "no host session: ${host%%:*}"; exit 1; }
     tmux list-windows -t "$host" >/dev/null 2>&1 || { echo "no host window: $host"; exit 1; }

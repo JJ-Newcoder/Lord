@@ -89,11 +89,16 @@ When the operator says `/lord <directive>` (or equivalent: "spawn three sessions
      }
    }
    ```
-5. **Spawn into the operator's attached window (DEFAULT, v2.7).** Run:
+5. **Spawn into the operator's attached window (DEFAULT, v3.x — LORDFIX-003).** Run:
    ```bash
-   ~/.claude/skills/lord/scripts/lord-tmux.sh start-here <host>:<win> <slug1> <slug2> <slug3>
+   ~/.claude/skills/lord/scripts/lord-tmux.sh start-here <slug1> <slug2> <slug3>
    ```
-   `<host>:<win>` is the operator's currently-attached session and window (resolve via `tmux display-message -p '#S:#I'` from the orchestrator pane). `start-here` splits panes inside that window, runs `claude --permission-mode plan` per slice, sets each pane's title to `<slug> · <slice-title>`, and emits `PANE <slug> <full-target>` lines for the manifest. It also enables `pane-border-status top` so titles render as headers.
+   The script resolves `<host>:<win>` from the caller's `$TMUX_PANE` automatically — no manual `tmux display-message` step. `start-here` splits panes inside the resolved window, runs `claude --permission-mode plan` per slice, sets each pane's title to `<slug> · <slice-title>`, and emits `PANE <slug> <full-target> <worktree>` lines for the manifest. It also enables `pane-border-status top` so titles render as headers.
+
+   **Override (rare):** pass `--window <host:win>` only when the orchestrator is driving panes from outside the operator's attached window (e.g. `$TMUX_PANE` is unset, or a daemon spawns into a different window deliberately):
+   ```bash
+   ~/.claude/skills/lord/scripts/lord-tmux.sh start-here --window jonasjakstas:7 <slug1> <slug2>
+   ```
 
    The manifest MUST record `tmux_target` per pane — `lord-daemon.ts` reads this field to issue `tmux kill-pane -t <target>` when the slice closes.
 6. **Open a viewer** (only when not using `start-here`). Run:
