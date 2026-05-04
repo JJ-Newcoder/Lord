@@ -220,6 +220,25 @@ scripts, inbox line shape, session resolution, and the inbox-drain protocol,
 see `ARCHITECTURE.md` § Daemon supervision & inbox-drain protocol — that is
 the binding source.
 
+## Pane lifecycle (BINDING — LORDFIX-001)
+
+Every pane spawned via `lord-tmux.sh start-here` is structurally compelled to traverse the full lifecycle below. The cooperative-rail directive (in `lord-tmux.sh`) and the Stop-hook violation rail (`hook-lifecycle-violation.sh`) are paired enforcers — a pane that skips a stage is surfaced to the orchestrator as `DRIFT_DETECTED(drift_kind=idle_too_long)`.
+
+```
+CREATED → PLAN_PRESENTED → STATUS_CHANGED→IN_PROGRESS → [FILE_LOCK_ACQUIRED/RELEASED]* → COMMIT_LANDED+ → CLOSED → STATUS_CHANGED→{DONE|PARTIAL|FAILED|BLOCKED}
+```
+
+Stage contracts:
+
+- **PLAN_PRESENTED** — first non-trivial reply MUST end with `ExitPlanMode`. The PreToolUse hook (`hook-plan-presented.sh`) emits `PLAN_PRESENTED` to slice_events and **denies** the tool so the in-pane "1/2/3/4" UX never renders. Operator verdict arrives via `tmux send-keys` only — never typed by the implementer, never auto-inferred from silence.
+- **STATUS_CHANGED→IN_PROGRESS** — emitted by `slice-claim`. `slice-claim` must NOT run until the orchestrator types an approval keystroke.
+- **FILE_LOCK_ACQUIRED / FILE_LOCK_RELEASED** — emitted manually around any write to a path declared in the slice's `## Scope: In` list. Use `scripts/slice-event.ts` with the canonical `DATABASE_URL` prefix (`.env` shadows the env var via duplicate-key — without the prefix, writes silently fail).
+- **COMMIT_LANDED** — emitted both by the PostToolUse `commit-observer` hook AND by a manual `slice-event.ts --type COMMIT_LANDED` call after every commit. Belt-and-suspenders.
+- **CLOSED + STATUS_CHANGED→{verdict}** — emitted by `slice-close`. Mandatory final action; close-judge selects the verdict.
+- **DRIFT_DETECTED(idle_too_long)** — Stop-hook violation rail emits this when a pane reaches WORK_IDLE without ever claiming (`evidence=lifecycle_violation:idle_without_claim`) or after claim without closing across two consecutive idle ticks (`evidence=lifecycle_violation:idle_without_close`). One-shot per (slug, kind).
+
+The operator-decision channel is the orchestrator's `AskUserQuestion` surface bridged to the pane via `lord-tmux.sh send <target> "<verdict>"`. There is **no** in-pane self-approval path.
+
 ## Hard boundaries (binding)
 
 - /lord does not edit source code in the parent repo.
