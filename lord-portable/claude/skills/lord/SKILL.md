@@ -33,6 +33,28 @@ When this SKILL.md disagrees with any of the above, the SKILL.md is wrong — fi
 For the substrate map (slice-loop tables, classifier, tmux, drivers under
 `~/.claude/skills/lord/scripts/`), see `ARCHITECTURE.md` § Substrate.
 
+## Multi-tenant operation (LORD-001)
+
+/lord substrate is host-repo-agnostic as of LORD-001. The orchestrator and its scripts no longer hardcode `~/Desktop/Serverio/Excelerator`; any tenant repo registered under `~/.claude/skills/slice-loop/state/tenants.json` can host a /lord round. The host repo for a given operation is resolved through `~/.claude/skills/lord/scripts/lib/resolve-host-repo.sh` (bash) and `lib/resolve-host-repo.ts` (TS, used by `lord-daemon`) with this precedence — first match wins:
+
+1. `--host-repo <abs-path>` flag passed to the script.
+2. `LORD_HOST_REPO` exported in the calling environment.
+3. `~/.claude/skills/lord/state/config.json` → `.sessions[<sess>].host_repo`.
+4. cwd autodetect: `$PWD` qualifies if it has `.cortex-slices/` AND either a `slice:plan` script in `package.json` or `scripts/slice-plan.ts`.
+5. Hard error — there is no Excelerator fallback in active code paths. The handoff script has a one-time deprecation fallback for legacy manifests authored before LORD-001 landed.
+
+The `/lord` manifest written at session creation MUST include the resolved `host_repo` field at the manifest root — `lord-daemon` uses it to scope events from the matching tenant's `slice_event` channel into the correct session inbox. Manifests without `host_repo` are matched only against Excelerator with a daemon-log deprecation note.
+
+Spawning from a non-Excelerator tenant:
+
+```bash
+cd ~/Desktop/Serverio/Artificial_Company_augmented
+# /lord <directive> — orchestrator resolves cwd as host, registers slices in
+# A's Postgres ledger, and spawns worktrees under A/.claude/worktrees/.
+```
+
+The daemon (`com.lord.daemon` LaunchAgent) reads `tenants.json` on startup, opens one Postgres LISTEN client per tenant via the shared listener library, and tags each inbox line with `tenant_path` for downstream attribution. DSN translation (e.g. docker-network `postgres:5432` → host-reachable `127.0.0.1:15432`) is operator-controlled via `state/config.json` `dsn_overrides` keyed by tenant path; the canonical `tenants.json` registry stays untouched.
+
 ## Boot ritual — slice-first session creation
 
 When the operator says `/lord <directive>` (or equivalent: "spawn three sessions to do X", "round<N>: A, B, C in parallel"):
@@ -54,10 +76,11 @@ When the operator says `/lord <directive>` (or equivalent: "spawn three sessions
      --risk LOW
    ```
    The classifier auto-promotes risk to `HIGH` and `BLOCK`s creation if a mutation slice touches a protected path without an ADR ref. Output is one line: `PLANNED <slug> <body-path> <risk>` or `BLOCKED <slug> <reason>`.
-4. **Compose the /lord manifest** at `~/.claude/skills/lord/state/<sess>.json`:
+4. **Compose the /lord manifest** at `~/.claude/skills/lord/state/<sess>.json`. The `host_repo` field (LORD-001, required for new manifests) pins the tenant whose Postgres ledger backs this round:
    ```json
    {
      "session": "round5",
+     "host_repo": "/Users/jonasjakstas/Desktop/Serverio/Excelerator",
      "policy": "<free-form rationale>",
      "panes": {
        "0": { "label": "G", "slice_slug": "ROUND5-001-merge",     "depends_on": [],    "stage": "planning", "stuck_count": 0, "drift_count": 0 },
@@ -79,9 +102,53 @@ When the operator says `/lord <directive>` (or equivalent: "spawn three sessions
    ```
    The helper resolves a viewer host in this order: VS Code if running (default for this operator), Terminal.app fallback, iTerm.app fallback. Do not substitute "tell the operator to attach manually". Helper non-zero → surface error plus `tmux attach -t <sess>` fallback only after the helper actually failed.
 7. **Confirm the daemon is loaded.** `launchctl print gui/$(id -u)/com.lord.daemon` must report `state = running`. If not, run `~/.claude/skills/lord/scripts/install-launchd.sh` before proceeding. There is no cron fallback in v3.0.
+8. **Emit the Spawn Block to the operator (BINDING).** Immediately after step 5 succeeds, the orchestrator MUST render a markdown block in its reply that gives the operator a complete map of what was just spawned. No exceptions; the operator cannot see the tmux panes from the parent claude session. Template:
+
+   ```
+   ## /lord <session> — spawned
+
+   | Pane | Slug | Worktree | Body | Deps |
+   | --- | --- | --- | --- | --- |
+   | <tmux_target> | <slug> | <worktree relative to ~> | .cortex-slices/<slug>.md | <deps or —> |
+   …
+
+   - Window: `<host:win>` (attach: `tmux attach -t <host> \; select-window -t <win>`)
+   - Manifest: `~/.claude/skills/lord/state/<sess>.json`
+   - Inbox: `~/.claude/skills/lord/state/<sess>.inbox.jsonl` (drained on every operator turn)
+   - Daemon: <RUNNING|NOT-RUNNING> (pid <n>)
+
+   **How communication works**
+   - Spawned panes emit events → daemon → inbox JSONL → orchestrator drains on each turn.
+   - Operator may type into a pane directly OR answer the orchestrator's AskUserQuestion (Approve / Refine / Reject) when a plan-mode gate fires.
+   - The orchestrator never edits source in this repo. It only sends keystrokes via `lord-tmux.sh send` or surfaces gates via AskUserQuestion.
+   ```
 
 For the two-rail (cooperative directive + coerced Stop hook) emission contract
 that every spawned pane honours, see `ARCHITECTURE.md` § Pane lifecycle emission.
+
+## Operator visibility (BINDING — every turn while a round is active)
+
+The operator works from the parent claude session. They cannot see the spawned tmux panes unless they switch tmux clients. Therefore the orchestrator MUST, on **every** operator turn while at least one /lord round has open panes, render a Status Block in its reply BEFORE doing anything else.
+
+The Status Block has three required parts:
+
+1. **`lord-status` snapshot.** Run `~/.claude/skills/lord/scripts/lord-status.sh 2>&1` and embed the rendered output (or its key sections) inside a fenced code block. This already covers daemon health, recent slice_events, file-locks, inbox depth, ledger status counts, and tmux pane titles.
+2. **Per-pane stage table** (rendered from the manifest + inbox tail):
+
+   | Pane | Slug | Stage | Last event | Awaiting input? | Plan gate open? |
+   | --- | --- | --- | --- | --- | --- |
+   | … | … | … | <event_type @ HH:MM> | yes/no | yes/no |
+
+   - `Stage` is the manifest's `panes.<i>.stage` value, refreshed by the drain loop.
+   - `Last event` is the most recent inbox row for that slug.
+   - `Awaiting input?` is `payload.awaiting_input == true` from the most recent WORK_IDLE — surface immediately if true.
+   - `Plan gate open?` is `event_type == 'PLAN_PRESENTED'` with no subsequent decision recorded.
+
+3. **Open gates summary.** For every pane with `Plan gate open? = yes` AND deps met, the orchestrator MUST raise an `AskUserQuestion` with Approve / Refine / Reject (see the Operator surface section). Gates with unmet deps are listed as `held` with the blocking slug(s).
+
+Skipping the Status Block leaves the operator blind. The cost of rendering it is one Bash call and ~30 lines of text — far cheaper than an unattended drift or a missed plan gate.
+
+**When to skip:** only when the operator's current turn is itself a `/lord stop` / `cancel` / round-tear-down request, or when no /lord manifest has any pane with stage ≠ `done`. In every other case, render.
 
 ## Manifest stage ↔ slice status mapping
 

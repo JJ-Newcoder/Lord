@@ -39,7 +39,27 @@ case "$cmd" in
     [[ $# -ge 1 ]] || { echo "need at least one slug"; exit 2; }
     tmux has-session -t "${host%%:*}" 2>/dev/null || { echo "no host session: ${host%%:*}"; exit 1; }
     tmux list-windows -t "$host" >/dev/null 2>&1 || { echo "no host window: $host"; exit 1; }
-    REPO=/Users/jonasjakstas/Desktop/Serverio/Excelerator
+    # LORD-001: parameterized host repo. Precedence in lib/resolve-host-repo.sh:
+    # --host-repo flag → LORD_HOST_REPO env → config.json[<sess>].host_repo →
+    # cwd autodetect → hard error. NO Excelerator fallback.
+    . "$(dirname "$0")/lib/resolve-host-repo.sh"
+    REPO="$(resolve_host_repo --session "${host%%:*}" "$@")" || exit $?
+    echo "[lord-tmux start-here] host repo: $REPO" >&2
+    # Strip --host-repo / --host-repo=... from "$@" so the slug loop below sees
+    # only positional slug args.
+    _filtered=()
+    _i=1
+    while (( _i <= $# )); do
+      _arg="${!_i}"
+      case "$_arg" in
+        --host-repo)        _i=$((_i+2)); continue ;;
+        --host-repo=*)      _i=$((_i+1)); continue ;;
+      esac
+      _filtered+=("$_arg")
+      _i=$((_i+1))
+    done
+    set -- "${_filtered[@]}"
+    [[ $# -ge 1 ]] || { echo "need at least one slug after flag-strip"; exit 2; }
     extract_next_prompt() {
       awk '/^## Next prompt$/{flag=1;next} /^## /{flag=0} flag' "$1"
     }
@@ -66,6 +86,11 @@ The pane Stop hook (coerced rail) emits WORK_IDLE on every turn-end automaticall
 [end directive]
 
 DIR
+    # Round trunk = the branch the host repo is currently on. Slice branches
+    # fork from here and (on DONE) fast-forward back here via slice-close.
+    ROUND_TRUNK=$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    [[ -z "$ROUND_TRUNK" || "$ROUND_TRUNK" == "HEAD" ]] && {
+      echo "cannot resolve round trunk in $REPO" >&2; exit 1; }
     # Spawn one pane per slug by splitting inside the host window.
     for slug in "$@"; do
       body="$REPO/.cortex-slices/${slug}.md"
@@ -73,13 +98,33 @@ DIR
       prompt="$(extract_next_prompt "$body")"
       [[ -z "$prompt" ]] && { echo "$slug: no Next prompt section — skipping" >&2; continue; }
       title_line="$(awk '/^# /{sub(/^# +/,""); print; exit}' "$body")"
+      # ROUND15-001: per-slice git worktree. Spawned panes operate on
+      # slice/<slug> branch in .claude/worktrees/<slug>/, isolating staging
+      # state from sibling panes (regression target: round14 dbe8b36).
+      WT_DIR="$REPO/.claude/worktrees/${slug}"
+      WT_BRANCH="slice/${slug}"
+      if [[ ! -d "$WT_DIR" ]]; then
+        if git -C "$REPO" show-ref --verify --quiet "refs/heads/${WT_BRANCH}"; then
+          git -C "$REPO" worktree add "$WT_DIR" "$WT_BRANCH" >/dev/null 2>&1 || {
+            echo "$slug: worktree add (existing branch) failed — skipping" >&2; continue; }
+        else
+          git -C "$REPO" worktree add -b "$WT_BRANCH" "$WT_DIR" "$ROUND_TRUNK" >/dev/null 2>&1 || {
+            echo "$slug: worktree add failed — skipping" >&2; continue; }
+        fi
+      fi
+      # Overlay shared, gitignored runtime state so the worktree is functional
+      # without copying node_modules or duplicating .env.
+      [[ -d "$REPO/node_modules" && ! -e "$WT_DIR/node_modules" ]] && \
+        ln -sfn "$REPO/node_modules" "$WT_DIR/node_modules"
+      [[ -f "$REPO/.env" && ! -e "$WT_DIR/.env" ]] && \
+        ln -sfn "$REPO/.env" "$WT_DIR/.env"
       tmpf=$(mktemp -t lord-here-${slug})
       # Cooperative rail: prepend directive paragraph so the spawned claude sees it
       # before its slice-specific Next-prompt body.
       { printf '%s\n' "$DIRECTIVE"; printf '%s\n' "$prompt"; } > "$tmpf"
       # Capture the new pane's full id by listing panes before/after split.
       before=$(tmux list-panes -t "$host" -F '#{pane_id}' | sort -u)
-      tmux split-window -t "$host" -h -c "$REPO" >/dev/null
+      tmux split-window -t "$host" -h -c "$WT_DIR" >/dev/null
       after=$(tmux list-panes -t "$host" -F '#{pane_id}' | sort -u)
       new_id=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | head -1)
       [[ -z "$new_id" ]] && { echo "split failed for $slug" >&2; continue; }
@@ -90,10 +135,11 @@ DIR
       tmux select-pane -t "$target" -T "${slug} · ${title_line:-untitled}"
       # Coerced rail: export SLICE_SLUG + REPO into the pane shell so the Stop hook
       # (configured in spawned-settings.json) can resolve them; then launch claude
-      # with the per-pane settings file.
-      tmux send-keys -t "$target" "export SLICE_SLUG=${slug} REPO=${REPO}" Enter
+      # with the per-pane settings file. REPO points at the worktree;
+      # LORD_HOST_REPO retains the host checkout so slice-close can ff-merge back.
+      tmux send-keys -t "$target" "export SLICE_SLUG=${slug} REPO=${WT_DIR} LORD_HOST_REPO=${REPO} LORD_ROUND_TRUNK=${ROUND_TRUNK}" Enter
       tmux send-keys -t "$target" "claude --settings ${SETTINGS} --permission-mode plan \"\$(cat $tmpf)\"" Enter
-      printf 'PANE %s %s\n' "$slug" "$target"
+      printf 'PANE %s %s %s\n' "$slug" "$target" "$WT_DIR"
     done
     tmux select-layout -t "$host" tiled >/dev/null
     ;;
@@ -123,19 +169,43 @@ DIR
     tmpf="/tmp/lord-send-${tag}.msg"
     printf '%s' "$msg" > "$tmpf"
     tmux load-buffer -b "lord-${tag}" "$tmpf"
+    # Bracketed paste only — DO NOT send Enter yet. Enter races with the
+    # bracketed-paste end marker (ESC[201~) propagating through the TUI's
+    # input handler; if Enter lands first the TUI submits an empty / partial
+    # message. Verified failure mode on AG-005 (round14, 2026-05-03).
     tmux paste-buffer -t "$target" -b "lord-${tag}" -p -d
-    tmux send-keys -t "$target" Enter
     rm -f "$tmpf"
-    # Verify: re-capture pane after 600ms; if last 240 chars do not contain the
-    # directive's last 24-char tail, resend once via send-keys (legacy path).
-    sleep 0.6
-    tail24="${msg: -24}"
-    cap="$(tmux capture-pane -t "$target" -p -S -8 | tr -d '\r' | tail -c 240)"
-    if [[ -n "$tail24" && "$cap" != *"$tail24"* ]]; then
-      echo "send-verify: tail not found in pane capture; resending via send-keys" >&2
-      tmux send-keys -t "$target" "$msg" Enter
+    # Poll-verify the message tail is visible in the pane capture before
+    # submitting Enter. Capture includes the bottom input field, so a tail
+    # match means the paste landed in the input. Strip ANSI + zero-width +
+    # whitespace before comparing to dodge wrap markers and prompt glyphs.
+    tail_n="${#msg}"
+    (( tail_n > 64 )) && tail_n=64
+    tail_n_arg="${msg: -$tail_n}"
+    # Normalise tail for fuzzy comparison: collapse whitespace, drop ANSI.
+    norm_tail="$(printf '%s' "$tail_n_arg" | tr -s '[:space:]' ' ')"
+    deadline=$((SECONDS + 6))
+    landed=0
+    while (( SECONDS < deadline )); do
+      cap="$(tmux capture-pane -t "$target" -p -S -12 \
+              | sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' \
+              | tr -d '\r' | tr -s '[:space:]' ' ' | tail -c 1200)"
+      if [[ "$cap" == *"$norm_tail"* ]]; then landed=1; break; fi
+      sleep 0.15
+    done
+    if (( landed == 1 )); then
+      # Brief settle so the TUI finishes its input-render frame, then submit.
+      sleep 0.1
+      tmux send-keys -t "$target" Enter
+      echo "sent $target (len ${#msg}, paste-buffer, verified-then-enter)"
+    else
+      # Paste did not land within deadline. Do NOT silently fall back to
+      # send-keys "$msg" Enter — that path is fragile with multibyte UTF-8
+      # (Unicode arrows, em-dashes) and was the second-order bug behind
+      # truncated submissions. Surface failure to the orchestrator.
+      echo "send-FAILED $target (len ${#msg}) — tail not visible in pane after 6s" >&2
+      exit 3
     fi
-    echo "sent $target (len ${#msg}, paste-buffer)"
     ;;
   answer)
     # Single-key answers (1/2/3/4) are race-immune; keep direct send-keys.

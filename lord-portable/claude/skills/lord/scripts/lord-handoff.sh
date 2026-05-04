@@ -21,13 +21,29 @@ for arg in "${@:2}"; do
   [[ "$arg" == "--json" ]] && JSON=true
 done
 
-DATABASE_URL="${DATABASE_URL:-postgresql://excelerator:excelerator_dev@127.0.0.1:15432/excelerator}"
 STATE="$HOME/.claude/skills/lord/state"
 HANDOFFS="$HOME/.claude/skills/lord/handoffs"
+HANDOFF_LOG="$STATE/handoff.log"
 mkdir -p "$HANDOFFS"
 
 MANIFEST="$STATE/${ROUND}.json"
 [[ -f "$MANIFEST" ]] || { echo "ERR: no manifest at $MANIFEST" >&2; exit 1; }
+
+# LORD-001: resolve host repo from manifest.host_repo (new field). Manifests
+# authored before LORD-001 lack it — fall back to legacy Excelerator with a
+# one-time deprecation note logged to $HANDOFF_LOG (not console).
+. "$(dirname "$0")/lib/resolve-host-repo.sh"
+HOST_REPO_FROM_MANIFEST=$(jq -r '.host_repo // empty' "$MANIFEST" 2>/dev/null || true)
+if [[ -n "$HOST_REPO_FROM_MANIFEST" ]]; then
+  REPO="$HOST_REPO_FROM_MANIFEST"
+  DATABASE_URL="${DATABASE_URL:-$(resolve_host_dsn "$REPO")}"
+else
+  REPO="$HOME/Desktop/Serverio/Excelerator"
+  DATABASE_URL="${DATABASE_URL:-$(resolve_host_dsn "$REPO" --legacy-excelerator)}"
+  printf '%s manifest=%s lacks host_repo; legacy Excelerator fallback applied\n' \
+    "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$MANIFEST" >> "$HANDOFF_LOG"
+fi
+export DATABASE_URL
 
 q() { psql "$DATABASE_URL" -tA -F '|' -c "$1" 2>/dev/null; }
 
@@ -51,7 +67,7 @@ HOST_SESSION=$(jq -r '.host_session // "(none)"' "$MANIFEST")
 # Helpers — per-slug derivations from slice_events
 events_count() { q "SELECT count(*) FROM slice_events e JOIN slices s ON s.id = e.slice_id WHERE s.slug = '$1'"; }
 commits_for()  { q "SELECT DISTINCT e.payload->>'commit_sha' FROM slice_events e JOIN slices s ON s.id = e.slice_id WHERE s.slug = '$1' AND e.event_type='COMMIT_LANDED' AND e.payload ? 'commit_sha'"; }
-commit_subject() { git -C "$HOME/Desktop/Serverio/Excelerator" log -1 --pretty=%s "$1" 2>/dev/null | head -c 60; }
+commit_subject() { git -C "$REPO" log -1 --pretty=%s "$1" 2>/dev/null | head -c 60; }
 denies_for()   { q "SELECT count(*) FROM slice_events e JOIN slices s ON s.id = e.slice_id WHERE s.slug = '$1' AND e.event_type='FILE_LOCK_DENIED'"; }
 acquires_for() { q "SELECT count(*) FROM slice_events e JOIN slices s ON s.id = e.slice_id WHERE s.slug = '$1' AND e.event_type='FILE_LOCK_ACQUIRED'"; }
 status_of()    { q "SELECT status FROM slices WHERE slug = '$1'"; }
@@ -148,7 +164,6 @@ fi
   echo
   echo "_Git-log fallback (subject mentions \`${UPPER_ROUND}-\`):_"
   echo
-  REPO="$HOME/Desktop/Serverio/Excelerator"
   any2=false
   while IFS=$'\t' read -r sha sub; do
     [[ -z "$sha" ]] && continue
