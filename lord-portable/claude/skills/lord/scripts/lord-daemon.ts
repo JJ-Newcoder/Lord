@@ -24,7 +24,93 @@ import { loadTenantsWithDsn, type TenantWithDsn } from './lib/resolve-host-repo.
 
 const STATE_DIR = path.join(os.homedir(), '.claude', 'skills', 'lord', 'state');
 const DAEMON_LOG = path.join(STATE_DIR, 'daemon.log');
+const WAKEUPS_LOG = path.join(STATE_DIR, 'orchestrator-wakeups.jsonl');
+const DAEMON_CONFIG_PATH = path.join(STATE_DIR, 'daemon-config.json');
 const LEGACY_EXCELERATOR = path.join(os.homedir(), 'Desktop', 'Serverio', 'Excelerator');
+
+const WAKEUP_EVENT_TYPES = new Set([
+  'PLAN_PRESENTED',
+  'DRIFT_DETECTED',
+  'CLOSED',
+  'LIFECYCLE_VIOLATION',
+  'STUCK_DETECTED',
+  'STATUS_CHANGED',
+  'COMMIT_LANDED',
+]);
+
+interface DaemonConfig {
+  macosNotify: boolean;
+  wakeupLog: boolean;
+}
+
+let daemonConfig: DaemonConfig = { macosNotify: true, wakeupLog: true };
+const wakeupSeen = new Set<string>();
+
+async function loadDaemonConfig(): Promise<void> {
+  try {
+    const raw = await fs.readFile(DAEMON_CONFIG_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<DaemonConfig>;
+    daemonConfig = {
+      macosNotify: parsed.macosNotify ?? true,
+      wakeupLog: parsed.wakeupLog ?? true,
+    };
+  } catch {
+    /* defaults retained */
+  }
+}
+
+function isWakeupEvent(ev: SliceEvent): boolean {
+  if (WAKEUP_EVENT_TYPES.has(ev.eventType)) return true;
+  const payload = ev.payload;
+  if (payload && typeof payload === 'object' && payload['awaiting_input'] === true) return true;
+  return false;
+}
+
+function fireMacosNotification(title: string, message: string): void {
+  try {
+    const safeTitle = title.replace(/"/g, '\\"');
+    const safeMsg = message.replace(/"/g, '\\"');
+    const script = `display notification "${safeMsg}" with title "${safeTitle}"`;
+    const child = spawn('osascript', ['-e', script], { stdio: 'ignore', detached: true });
+    child.on('error', () => {/* swallow */});
+    child.unref();
+  } catch {
+    /* swallow */
+  }
+}
+
+async function emitWakeup(
+  ev: SliceEvent,
+  session: string,
+): Promise<void> {
+  const key = String(ev.eventId);
+  if (wakeupSeen.has(key)) return;
+  wakeupSeen.add(key);
+  if (wakeupSeen.size > 5000) {
+    const drop = wakeupSeen.values().next().value;
+    if (drop !== undefined) wakeupSeen.delete(drop);
+  }
+  const record = {
+    ts: new Date().toISOString(),
+    event_id: ev.eventId,
+    slug: ev.slug,
+    event_type: ev.eventType,
+    session,
+  };
+  if (daemonConfig.wakeupLog) {
+    try {
+      await fs.appendFile(WAKEUPS_LOG, JSON.stringify(record) + '\n', 'utf8');
+    } catch {
+      /* swallow */
+    }
+  }
+  if (daemonConfig.macosNotify) {
+    fireMacosNotification(
+      `lord:${session}`,
+      `${ev.eventType} ${ev.slug ?? ''}`.trim(),
+    );
+  }
+}
 
 // The shared listener library lives in Excelerator's tree (it is generic
 // Postgres LISTEN/NOTIFY code; tenants do not need their own copy). The
@@ -210,6 +296,10 @@ async function consumeTenant(
         `drained tenant=${tenant.path} → ${session}.inbox.jsonl event_id=${ev.eventId} type=${ev.eventType} slug=${ev.slug}`,
       );
 
+      if (isWakeupEvent(ev)) {
+        await emitWakeup(ev, session);
+      }
+
       if (
         isTerminalStatus &&
         pane.tmux_target &&
@@ -231,7 +321,10 @@ async function consumeTenant(
 
 async function main(): Promise<void> {
   await fs.mkdir(STATE_DIR, { recursive: true });
-  await logDaemon(`starting; listener-lib=${LISTENER_LIB}; state=${STATE_DIR}`);
+  await loadDaemonConfig();
+  await logDaemon(
+    `starting; listener-lib=${LISTENER_LIB}; state=${STATE_DIR}; macosNotify=${daemonConfig.macosNotify}; wakeupLog=${daemonConfig.wakeupLog}`,
+  );
 
   const factory = await loadListenerFactory();
   const tenants = await loadTenantsWithDsn();

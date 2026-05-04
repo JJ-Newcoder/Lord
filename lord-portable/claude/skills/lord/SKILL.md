@@ -15,6 +15,75 @@ user-invocable: true
 > in the sibling `ARCHITECTURE.md` — this file carries the boot ritual, operator
 > protocol, and stop conditions only.
 
+## Waker contract (BINDING)
+
+**Authority: highest in this file.** This contract precedes every other ritual. Boot step 0 below runs before "Boot ritual — slice-first session creation", before the Status Block, before any inbox drain. The waker exists because every prior fix round confirmed the orchestrator going blind to spawned panes — formal gate, prose halt, idle, drift, commit — is the dominant failure mode.
+
+### (a) Boot step 0 — arm Monitor on every `/lord` invocation
+
+On every `/lord <directive>` (including the empty form `/lord` after `/clear` or compaction), the orchestrator's first tool call MUST be a `Monitor` arm against the inbox tail using the wide regex below:
+
+```
+tail -F ~/.claude/skills/lord/state/*.inbox.jsonl
+```
+
+with regex (single string, applied per line):
+
+```
+PLAN_PRESENTED|DRIFT_DETECTED|CLOSED|LIFECYCLE_VIOLATION|STUCK_DETECTED|STATUS_CHANGED|COMMIT_LANDED|"awaiting_input":true|Halting\.|Awaiting orchestrator|Approve / Refine / Reject|Operator decision|"idle_seconds":(3[0-9]|[4-9][0-9]|[1-9][0-9]{2,})
+```
+
+Re-arm unconditionally — never trust prior-turn Monitor state. `/clear` and conversation compaction silently drop the channel; the only correctness guarantee is unconditional re-arm. If `Monitor` is unavailable (e.g. the harness has it deferred), surface that fact to the operator and fall back to `state/orchestrator-wakeups.jsonl` polling on each turn.
+
+### (b) Wide regex — what counts as a wake-up signal
+
+The single regex above unifies five signal classes:
+
+| Class | Tokens |
+|---|---|
+| Gate events | `PLAN_PRESENTED`, `DRIFT_DETECTED`, `CLOSED`, `LIFECYCLE_VIOLATION`, `STUCK_DETECTED` |
+| State changes | `STATUS_CHANGED`, `COMMIT_LANDED` |
+| Idle thresholds | `"idle_seconds":<n>` where n ≥ 30 |
+| Prose-halt patterns | `Halting.`, `Awaiting orchestrator`, `Approve / Refine / Reject`, `Operator decision` |
+| Formal flag | `"awaiting_input":true` |
+
+`LIFECYCLE_VIOLATION` is reserved; until ADR-145 ratifies the enum amendment, panes emit `DRIFT_DETECTED` with payload `reason=lifecycle_violation:*`. The regex catches both surfaces.
+
+### (c) Probe-before-narrate — inference is forbidden
+
+Every state report — Status Block, Spawn Block, "round status", any prose claim about a pane's stage — MUST be backed by a fresh probe of all three sources, in this order:
+
+1. `slice-list --json` (host-repo–scoped) — authoritative slice status.
+2. `tail -n 50 ~/.claude/skills/lord/state/<sess>.inbox.jsonl` — last events.
+3. `tmux capture-pane -t <pane.tmux_target> -p -S -120` — live pane terminal.
+
+Synthesizing state from prior-turn memory, manifest cache alone, or "last I saw" is a violation. The cost is one Bash call per source; the cost of hallucinating a pane's status is unbounded.
+
+### (d) Prose-verdict rule — no numeric keystrokes into cooperative-rail panes
+
+Cooperative-rail panes (the default since LORDFIX-001) halt at a bare `❯` prompt with the prose marker `Halting. Awaiting orchestrator verdict via tmux send-keys.`. Verdicts to such panes are delivered ONLY as prose via:
+
+```
+~/.claude/skills/lord/scripts/lord-tmux.sh send <tmux_target> "<prose verdict>"
+```
+
+Numeric keystrokes (`1`, `2`, `3`, `4`) are **forbidden** for cooperative-rail panes — they land in the bare prompt as literal text and the pane never resumes. Numeric keystrokes are reserved for the legacy in-pane "1/2/3/4 Approve / Refine / Reject" UX, which the PLAN_PRESENTED PreToolUse hook (`hook-plan-presented.sh`) explicitly suppresses by denying `ExitPlanMode`. If you see a `❯` halt in `tmux capture-pane`, the pane is cooperative-rail; send prose.
+
+### Renderers (canonical Status Block / Spawn Block sources)
+
+The orchestrator MUST use these two renderers when emitting Status / Spawn Blocks; do not hand-author equivalents:
+
+- `~/.claude/skills/lord/scripts/lord-render-spawn-block.ts <session>` — Spawn Block markdown.
+- `~/.claude/skills/lord/scripts/lord-render-status-block.ts <session>` — per-pane stage table + open-gate summary.
+
+Both shell out to `<host_repo>/scripts/slice-list.ts --json` when present and fall back to manifest-only output otherwise. Both read `state/<sess>.inbox.jsonl` for last-event timestamps.
+
+### Side-channel wakeups
+
+`lord-daemon` writes one line per gate event to `state/orchestrator-wakeups.jsonl` with shape `{ts, event_id, slug, event_type, session}`, and fires a macOS `osascript` notification when `state/daemon-config.json.macosNotify === true`. This is the durable channel — survives `/clear`, survives orchestrator-process restart. Monitor is the in-session channel; the JSONL is the persistent ledger.
+
+---
+
 ## Single source of truth (binding)
 
 /lord is a thin orchestrator. It does not redefine any contract that another artifact owns. Every claim below points to the canonical authority; /lord consumes, never overrides.
