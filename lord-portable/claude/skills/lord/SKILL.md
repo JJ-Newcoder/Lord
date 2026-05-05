@@ -7,6 +7,40 @@ user-invocable: true
 
 # /lord — parallel-session warden (v3.0, event-driven inbox-drain)
 
+## Prose-VM mandate (HIGHEST AUTHORITY — read first)
+
+**/lord runs through the OpenProse VM. There is no bash bypass.**
+
+On every `/lord` invocation — including the empty `/lord` after `/clear` — the
+orchestrator's first non-Monitor tool call MUST embody the OpenProse VM and
+execute `~/.claude/skills/open-prose/examples/51-cockpit-navigator/index.prose.md`
+with at minimum these caller bindings:
+
+- `session`: the active tmux session name (resolved from `$TMUX_PANE`)
+- `host_repo`: the resolved host-repo absolute path
+- `directives`: `[]` for a probe turn, populated only when the orchestrator has
+  prose verdicts to deliver
+- `ledger_url`: the host-repo's slice-ledger DSN
+- `auto_adopt_orphans`: `false` unless the operator explicitly asks for adoption
+
+The run produces a `.agents/prose/runs/{id}/bindings/inbox-reporter/inbox.md`
+file. **That file is the only legal source for the Status Block's per-pane
+state, the Spawn Block's pane map, and any prose claim about a pane's stage.**
+Hand-rolled `tmux capture-pane` / `tail inbox.jsonl` invocations do not
+substitute. If the prose run fails, surface the failure to the operator —
+do not fall back to bash probes and pretend you observed the panes.
+
+The mandate exists because every prior round confirmed: when the orchestrator
+has a fast bash shortcut next to a slower contracted path, it takes the
+shortcut, drifts, and lies about pane state. The prose VM is slower per turn
+but produces a durable, inspectable observation surface that survives `/clear`,
+compaction, and re-arms — properties bash probes structurally cannot offer.
+
+This mandate sits above the Waker contract below: arm Monitor first (one
+tool call), then run the VM. Every other ritual in this file consumes the
+VM's outputs.
+
+
 > **v3.0 — Round7 Option-A backbone (Ref: ADR-145).** A supervised long-running
 > daemon (`com.lord.daemon` LaunchAgent) subscribes to the `slice_event` Postgres
 > channel and appends every event to `~/.claude/skills/lord/state/<sess>.inbox.jsonl`.
@@ -58,6 +92,8 @@ Every state report — Status Block, Spawn Block, "round status", any prose clai
 3. `tmux capture-pane -t <pane.tmux_target> -p -S -120` — live pane terminal.
 
 Synthesizing state from prior-turn memory, manifest cache alone, or "last I saw" is a violation. The cost is one Bash call per source; the cost of hallucinating a pane's status is unbounded.
+
+**Mandatory implementation: cockpit-navigator via OpenProse VM.** Sources (2) and (3) above — inbox tail + capture-pane classification — MUST be obtained by embodying the OpenProse VM and running `~/.claude/skills/open-prose/examples/51-cockpit-navigator/index.prose.md`. Its `bindings/inbox-reporter/inbox.md` is the only canonical observation surface. Bash `tmux capture-pane` and `tail inbox.jsonl` are forbidden as primary observation sources; they may be used only inside the prose services themselves (e.g. inside `pane-scanner`'s execution block), not as orchestrator-level shortcuts. If the VM run errors (`session_missing`, `ledger_unreachable`, `unknown_pane_state`), surface the error and stop — do not narrate state from raw bash. See the **Prose-VM mandate** at the top of this file.
 
 ### (d) Prose-verdict rule — no numeric keystrokes into cooperative-rail panes
 
@@ -124,9 +160,25 @@ cd ~/Desktop/Serverio/Artificial_Company_augmented
 
 The daemon (`com.lord.daemon` LaunchAgent) reads `tenants.json` on startup, opens one Postgres LISTEN client per tenant via the shared listener library, and tags each inbox line with `tenant_path` for downstream attribution. DSN translation (e.g. docker-network `postgres:5432` → host-reachable `127.0.0.1:15432`) is operator-controlled via `state/config.json` `dsn_overrides` keyed by tenant path; the canonical `tenants.json` registry stays untouched.
 
+## v1 hardening (2026-05-05 substrate pass)
+
+Five fixes landed in lord-v1 mechanics after the openprose-r1 round, applying receipt-bound substrate findings without changing v1's bash-imperative shape:
+
+| Fix | Where | What |
+|---|---|---|
+| substrate-8 | `scripts/lord-tmux.sh` `start-here` | Derives DSN per spawn from `tenants.json` keyed by `host_repo`, with `dsn_overrides` from `state/config.json` taking precedence. Hard-fails if no match. No more hardcoded Excelerator DSN in the spawn pre-directive. |
+| substrate-5 | `scripts/lord-slice-spawn.sh` | Path-existence pre-check on the slice body's `## Scope` `In:` paths under `MUTATE` intent. Warns to stderr by default; `--strict-paths` escalates to BLOCKED. `CREATE` intent skips. Catches plan-vs-reality drift before spawn. |
+| substrate-2 | `scripts/lord-tmux.sh` `send` | Paste-verification deadline 6 → 12 s, one paste retry, then literal `send-keys -l` fallback with warning instead of `exit 3`. Substantially reduces operator-typed `Enter` workarounds. |
+| spawn-directive template | `templates/spawn-directive.md` | Single source of truth for the cooperative-rail directive. Mustache slots `{{LORD_DSN}}`, `{{HOST_REPO}}`, `{{TENANT_DB_NAME}}` rendered per spawn. Inline heredoc kept as fallback. |
+| consolidate script | `scripts/lord-consolidate.sh` | Per-file checkout from named branches (instead of N-way octopus merge). Reads a `consolidation_map.json` declaring `{branch, paths}` per entry; later entries win on overlap. Codifies the per-artifact pattern proven on openprose-r1. |
+
+Memory: `~/.claude/projects/.../memory/feedback_consolidation_via_checkout.md`. The substrate-8 fix unblocks every non-Excelerator tenant from a recurring DSN-corruption class.
+
 ## Boot ritual — slice-first session creation
 
 When the operator says `/lord <directive>` (or equivalent: "spawn three sessions to do X", "round<N>: A, B, C in parallel"):
+
+0. **Prose VM run + orphan-body adoption (pre-flight, BLOCKING).** The orchestrator MUST have already embodied the OpenProse VM per the **Prose-VM mandate** above and produced `.agents/prose/runs/{id}/bindings/` for this turn. The cockpit-navigator run includes `orphan-body-adopter`, which detects `.cortex-slices/*.md` files without a ledger row. If the operator's directive references one of these orphans, the prose run's `adoption.adopted` list must include it (auto-adopt for `risk=LOW` + `intent=MUTATE` + no real-money / destructive markers) or the orphan must be registered manually via `slice-plan` before proceeding. **The spawn in step 5 is BLOCKED until the inbox-reporter binding for this turn exists on disk.** No exceptions; if the operator is impatient, the right answer is "the VM run failed for X, here's what we observed" — not "I skipped the VM and went straight to bash."
 
 1. **Decompose the directive into N slices**, one per parallel work unit. One slice = one tmux pane = one branch (typically) = one ADR (typically).
 2. **For each slice, draft a body file** at `.cortex-slices/<SLUG>.md` with the five sections enforced by `slices:gate`:
@@ -206,7 +258,7 @@ The operator works from the parent claude session. They cannot see the spawned t
 
 The Status Block has three required parts:
 
-1. **`lord-status` snapshot.** Run `~/.claude/skills/lord/scripts/lord-status.sh 2>&1` and embed the rendered output (or its key sections) inside a fenced code block. This already covers daemon health, recent slice_events, file-locks, inbox depth, ledger status counts, and tmux pane titles.
+1. **Cockpit-navigator inbox.** The orchestrator MUST have just embodied the OpenProse VM (per the Prose-VM mandate at the top of this file) and produced `.agents/prose/runs/{id}/bindings/inbox-reporter/inbox.md` THIS TURN. Embed that inbox table in the reply. Then optionally append a `lord-status.sh` snapshot for daemon-level telemetry (recent slice_events, file-locks, ledger status counts), but the inbox-reporter table — not lord-status — is the authoritative pane-state source.
 2. **Per-pane stage table** (rendered from the manifest + inbox tail):
 
    | Pane | Slug | Stage | Last event | Awaiting input? | Plan gate open? |
@@ -307,6 +359,29 @@ Stage contracts:
 - **DRIFT_DETECTED(idle_too_long)** — Stop-hook violation rail emits this when a pane reaches WORK_IDLE without ever claiming (`evidence=lifecycle_violation:idle_without_claim`) or after claim without closing across two consecutive idle ticks (`evidence=lifecycle_violation:idle_without_close`). One-shot per (slug, kind).
 
 The operator-decision channel is the orchestrator's `AskUserQuestion` surface bridged to the pane via `lord-tmux.sh send <target> "<verdict>"`. There is **no** in-pane self-approval path.
+
+## Risk gate at directive time (binding)
+
+Before any pane is spawned, the orchestrator MUST classify each slice's
+risk-and-intent and refuse to autonomously launch the dangerous ones. The
+gate fires on first directive, not on first commit:
+
+| Trigger in slice body or `--risk` flag | Action |
+|---|---|
+| `risk=HIGH` declared | Surface to operator with the slice's full body before spawn |
+| `intent=DESTRUCTIVE` (drop site, DROP TABLE, rm -rf, force-push) | Surface to operator before spawn |
+| Body mentions `real money`, `real customers`, `production data`, `real invoices` | Surface to operator before spawn — observable risk overrides declared risk |
+| Capital expenditure (new infrastructure, paid services, irreversible spend) | Surface to operator before spawn |
+| Cross-tenant operation (touches another tenant's repo or DB) | Surface to operator before spawn |
+
+For all other slices (`risk ∈ {LOW, MEDIUM}`, `intent ∈ {MUTATE, DOCUMENT,
+TEST}`, no real-money / capital / cross-tenant markers), the orchestrator
+proceeds autonomously per doctrine.
+
+The classifier in `cockpit-navigator/orphan-body-adopter.prose.md` already
+parses these markers; reuse it rather than re-implementing. The gate is at
+the boot ritual — once the pane is live and claimed, the in-pane Stop hook
+and `slices:gate` take over.
 
 ## Hard boundaries (binding)
 

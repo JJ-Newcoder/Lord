@@ -68,6 +68,23 @@ case "$cmd" in
     . "$(dirname "$0")/lib/resolve-host-repo.sh"
     REPO="$(resolve_host_repo --session "${host%%:*}" "$@")" || exit $?
     echo "[lord-tmux start-here] host repo: $REPO" >&2
+    # substrate-8 fix: derive canonical DSN for this tenant from tenants.json
+    # keyed by REPO, with dsn_overrides taking precedence. Hard-fail if no
+    # match — there is no Excelerator fallback (LORD-001).
+    TENANTS_JSON="$HOME/.claude/skills/slice-loop/state/tenants.json"
+    LORD_CONFIG_JSON="$HOME/.claude/skills/lord/state/config.json"
+    DSN=""
+    if [[ -f "$LORD_CONFIG_JSON" ]]; then
+      DSN="$(jq -r --arg p "$REPO" '.dsn_overrides[$p] // empty' "$LORD_CONFIG_JSON" 2>/dev/null)"
+    fi
+    if [[ -z "$DSN" && -f "$TENANTS_JSON" ]]; then
+      DSN="$(jq -r --arg p "$REPO" '.tenants[] | select(.path == $p) | .db_dsn' "$TENANTS_JSON" 2>/dev/null)"
+    fi
+    if [[ -z "$DSN" || "$DSN" == "null" ]]; then
+      echo "[lord-tmux start-here] no DSN for host_repo=$REPO in tenants.json or dsn_overrides — refusing to spawn" >&2
+      exit 1
+    fi
+    echo "[lord-tmux start-here] dsn: ${DSN%%@*}@…" >&2
     # Strip --host-repo / --host-repo=... from "$@" so the slug loop below sees
     # only positional slug args.
     _filtered=()
@@ -94,7 +111,19 @@ case "$cmd" in
     [[ -f "$SETTINGS" ]] || { echo "missing $SETTINGS — author it before start-here" >&2; exit 1; }
     # Cooperative-rail directive prefix injected at the top of every Next-prompt
     # body. Pairs with the Stop-hook coerced rail to give /lord both signals.
-    read -r -d '' DIRECTIVE <<'DIR' || true
+    # v3.x cleanup: template lives at templates/spawn-directive.md (single source
+    # of truth); fall back to the inline heredoc only if the template is missing.
+    DIRECTIVE_TEMPLATE="$(dirname "$0")/../templates/spawn-directive.md"
+    if [[ -f "$DIRECTIVE_TEMPLATE" ]]; then
+      DIRECTIVE="$(cat "$DIRECTIVE_TEMPLATE")"
+      # Substitute mustache slots with resolved values.
+      TENANT_DB_NAME="${DSN##*/}"; TENANT_DB_NAME="${TENANT_DB_NAME%%\?*}"
+      DIRECTIVE="${DIRECTIVE//\{\{LORD_DSN\}\}/$DSN}"
+      DIRECTIVE="${DIRECTIVE//\{\{HOST_REPO\}\}/$REPO}"
+      DIRECTIVE="${DIRECTIVE//\{\{TENANT_DB_NAME\}\}/$TENANT_DB_NAME}"
+    else
+      echo "[lord-tmux start-here] template missing, using inline fallback: $DIRECTIVE_TEMPLATE" >&2
+      read -r -d '' DIRECTIVE <<'DIR' || true
 [lord cooperative-rail directive — binding, do not paraphrase]
 This pane is anchored to slice slug "$SLICE_SLUG" (exported in your shell environment) and is observed by the /lord daemon via the slice_events Postgres channel (ADR-145). The full lifecycle every pane MUST traverse is:
 
@@ -107,13 +136,13 @@ Any deviation from this sequence is a lifecycle violation surfaced to the orches
 2. CLAIM GATE. Do NOT run scripts/slice-claim.ts until the orchestrator has typed an approval keystroke into this pane (typically the literal word "approve" or a refinement directive that you re-plan against). Premature claim corrupts the ledger.
 
 3. FILE-LOCK RAIL. Before you write to ANY path declared in this slice's "## Scope: In" list, emit FILE_LOCK_ACQUIRED for that path; after the final write to that path in your turn, emit FILE_LOCK_RELEASED:
-     DATABASE_URL=postgresql://excelerator:excelerator_dev@127.0.0.1:15432/excelerator \
+     DATABASE_URL=__LORD_DSN__ \
        npx tsx scripts/slice-event.ts --slug "$SLICE_SLUG" --type FILE_LOCK_ACQUIRED \
        --payload-json "{\"pane_id\":\"${TMUX_PANE:-unknown}\",\"path\":\"<relpath>\"}"
-   The DATABASE_URL prefix is mandatory — .env shadows the canonical URL via duplicate-key, and without the prefix slice-event writes silently fail.
+   The DATABASE_URL prefix above is the canonical DSN for THIS tenant (resolved from ~/.claude/skills/slice-loop/state/tenants.json keyed by host_repo, with overrides from ~/.claude/skills/lord/state/config.json dsn_overrides). The pane's sourced .env should already export DATABASE_URL pointing at the same DSN — the inline prefix is belt-and-suspenders against shadowing.
 
 4. COMMIT RAIL. After every git commit you land in this slice, immediately run:
-     DATABASE_URL=postgresql://excelerator:excelerator_dev@127.0.0.1:15432/excelerator \
+     DATABASE_URL=__LORD_DSN__ \
        npx tsx scripts/slice-event.ts --slug "$SLICE_SLUG" --type COMMIT_LANDED \
        --payload-json "{\"commit_sha\":\"$(git rev-parse HEAD)\",\"commit_subject\":\"$(git log -1 --pretty=%s)\"}"
    The PostToolUse commit-observer hook also emits this; the manual call is belt-and-suspenders and is REQUIRED.
@@ -124,6 +153,7 @@ The Stop hook auto-emits WORK_IDLE on every turn-end; do not emit WORK_IDLE manu
 [end directive]
 
 DIR
+    fi
     # Round trunk = the branch the host repo is currently on. Slice branches
     # fork from here and (on DONE) fast-forward back here via slice-close.
     ROUND_TRUNK=$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
@@ -158,8 +188,10 @@ DIR
         ln -sfn "$REPO/.env" "$WT_DIR/.env"
       tmpf=$(mktemp -t lord-here-${slug})
       # Cooperative rail: prepend directive paragraph so the spawned claude sees it
-      # before its slice-specific Next-prompt body.
-      { printf '%s\n' "$DIRECTIVE"; printf '%s\n' "$prompt"; } > "$tmpf"
+      # before its slice-specific Next-prompt body. Substitute __LORD_DSN__ with
+      # the tenant-resolved DSN (substrate-8 fix).
+      DIRECTIVE_RENDERED="${DIRECTIVE//__LORD_DSN__/$DSN}"
+      { printf '%s\n' "$DIRECTIVE_RENDERED"; printf '%s\n' "$prompt"; } > "$tmpf"
       # Capture the new pane's full id by listing panes before/after split.
       before=$(tmux list-panes -t "$host" -F '#{pane_id}' | sort -u)
       tmux split-window -t "$host" -h -c "$WT_DIR" >/dev/null
@@ -176,6 +208,10 @@ DIR
       # with the per-pane settings file. REPO points at the worktree;
       # LORD_HOST_REPO retains the host checkout so slice-close can ff-merge back.
       tmux send-keys -t "$target" "export SLICE_SLUG=${slug} REPO=${WT_DIR} LORD_HOST_REPO=${REPO} LORD_ROUND_TRUNK=${ROUND_TRUNK}" Enter
+      # Source the worktree .env so DATABASE_URL etc. land in the pane shell
+      # before claude launches; otherwise slice-event/claim/close fail silently
+      # and env.receipt.json captures an empty $DATABASE_URL hash.
+      tmux send-keys -t "$target" "[ -f .env ] && set -a && source .env 2>/dev/null && set +a; true" Enter
       tmux send-keys -t "$target" "claude --settings ${SETTINGS} --permission-mode plan \"\$(cat $tmpf)\"" Enter
       printf 'PANE %s %s %s\n' "$slug" "$target" "$WT_DIR"
     done
@@ -222,27 +258,43 @@ DIR
     tail_n_arg="${msg: -$tail_n}"
     # Normalise tail for fuzzy comparison: collapse whitespace, drop ANSI.
     norm_tail="$(printf '%s' "$tail_n_arg" | tr -s '[:space:]' ' ')"
-    deadline=$((SECONDS + 6))
+    poll_for_tail() {
+      local deadline=$((SECONDS + ${1:-12}))
+      while (( SECONDS < deadline )); do
+        local cap
+        cap="$(tmux capture-pane -t "$target" -p -S -12 \
+                | sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' \
+                | tr -d '\r' | tr -s '[:space:]' ' ' | tail -c 1200)"
+        if [[ "$cap" == *"$norm_tail"* ]]; then return 0; fi
+        sleep 0.15
+      done
+      return 1
+    }
     landed=0
-    while (( SECONDS < deadline )); do
-      cap="$(tmux capture-pane -t "$target" -p -S -12 \
-              | sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' \
-              | tr -d '\r' | tr -s '[:space:]' ' ' | tail -c 1200)"
-      if [[ "$cap" == *"$norm_tail"* ]]; then landed=1; break; fi
-      sleep 0.15
-    done
+    if poll_for_tail 12; then landed=1; fi
+    if (( landed == 0 )); then
+      # Substrate-2 retry: re-load + re-paste once. TUI input handlers occasionally
+      # drop the first paste during heavy render; the second usually lands.
+      tmux load-buffer -b "lord-${tag}r" "/tmp/lord-send-${tag}.msg" 2>/dev/null \
+        || { printf '%s' "$msg" > "/tmp/lord-send-${tag}.msg"; tmux load-buffer -b "lord-${tag}r" "/tmp/lord-send-${tag}.msg"; }
+      tmux paste-buffer -t "$target" -b "lord-${tag}r" -p -d
+      if poll_for_tail 8; then landed=1; echo "[lord-tmux send] retry succeeded for $target" >&2; fi
+    fi
+    rm -f "/tmp/lord-send-${tag}.msg" 2>/dev/null || true
     if (( landed == 1 )); then
       # Brief settle so the TUI finishes its input-render frame, then submit.
       sleep 0.1
       tmux send-keys -t "$target" Enter
       echo "sent $target (len ${#msg}, paste-buffer, verified-then-enter)"
     else
-      # Paste did not land within deadline. Do NOT silently fall back to
-      # send-keys "$msg" Enter — that path is fragile with multibyte UTF-8
-      # (Unicode arrows, em-dashes) and was the second-order bug behind
-      # truncated submissions. Surface failure to the orchestrator.
-      echo "send-FAILED $target (len ${#msg}) — tail not visible in pane after 6s" >&2
-      exit 3
+      # Both paste attempts failed to render. Last-resort: literal send-keys
+      # then Enter. UTF-8 caveat from prior comment still applies — this
+      # warns the operator instead of exiting 3 silently.
+      echo "[lord-tmux send] WARN $target: paste-verification failed twice (20s); falling back to send-keys" >&2
+      tmux send-keys -t "$target" -l "$msg"
+      sleep 0.2
+      tmux send-keys -t "$target" Enter
+      echo "sent $target (len ${#msg}, send-keys fallback — verify multibyte rendering)"
     fi
     ;;
   answer)

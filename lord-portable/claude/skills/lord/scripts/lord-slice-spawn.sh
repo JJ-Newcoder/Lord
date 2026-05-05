@@ -43,6 +43,72 @@ set -- "${_filtered[@]}"
 
 [[ -f "$BODY" ]] || { echo "BLOCKED $SLUG body-file-missing:$BODY"; exit 2; }
 
+# substrate-5 fix: path-existence pre-check. Parse the body's `## Scope` `In:`
+# bulleted list, extract backticked paths, and verify each exists in $REPO when
+# the slice's intent is MUTATE (the default). Surfaces authoring mistakes where
+# the slice claims to mutate a path that doesn't exist (e.g. typo, stale plan
+# vs reality, missed CREATE intent). Two opt-in modes via flag:
+#   --strict-paths   missing path → BLOCKED (hard fail)
+#   --warn-paths     missing path → stderr warning, proceed (default)
+# CREATE intent skips the check entirely.
+intent="MUTATE"
+strict_paths=0
+for a in "$@"; do
+  case "$a" in
+    --intent=CREATE|--intent=create) intent="CREATE" ;;
+    --intent=READ_ONLY|--intent=read_only|--intent=READ-ONLY) intent="READ_ONLY" ;;
+    --strict-paths) strict_paths=1 ;;
+  esac
+done
+# Also catch space-separated form: --intent CREATE
+prev=""; for a in "$@"; do
+  [[ "$prev" == "--intent" ]] && case "$a" in
+    CREATE|create) intent="CREATE" ;;
+    READ_ONLY|read_only|READ-ONLY) intent="READ_ONLY" ;;
+  esac
+  prev="$a"
+done
+if [[ "$intent" == "MUTATE" ]]; then
+  # Extract `In:` block from `## Scope` section, pull backticked paths.
+  in_paths=$(awk '
+    /^## Scope/    { in_scope=1; next }
+    /^## /         { in_scope=0 }
+    in_scope && /^In:/  { in_in=1; next }
+    in_scope && /^Out:/ { in_in=0 }
+    in_scope && in_in   { print }
+  ' "$BODY" | grep -oE '`[^`]+`' | tr -d '`' | sed 's|/$||')
+  missing=()
+  while IFS= read -r p; do
+    [[ -z "$p" ]] && continue
+    if [[ "$p" == *[*?\[]* ]]; then
+      # Glob path: expand inside REPO with nullglob.
+      found=$(cd "$REPO" 2>/dev/null && shopt -s nullglob; arr=( $p ); shopt -u nullglob; printf '%s\n' "${arr[@]}" | head -1)
+      [[ -z "$found" ]] && missing+=("$p")
+    else
+      # Literal path: simple existence test.
+      [[ ! -e "$REPO/$p" ]] && missing+=("$p")
+    fi
+  done <<< "$in_paths"
+  if (( ${#missing[@]} > 0 )); then
+    msg="substrate-5: ${#missing[@]} In: path(s) absent in $REPO under MUTATE intent: ${missing[*]}"
+    if (( strict_paths == 1 )); then
+      echo "BLOCKED $SLUG path-absent-strict:${missing[0]}"
+      echo "[lord-slice-spawn] $msg" >&2
+      exit 6
+    else
+      echo "[lord-slice-spawn] WARN $msg (use --intent CREATE if expected, --strict-paths to block)" >&2
+    fi
+  fi
+fi
+
+# Strip --strict-paths so it doesn't leak into slice-plan.ts argv.
+_filtered2=()
+for a in "$@"; do
+  [[ "$a" == "--strict-paths" ]] && continue
+  _filtered2+=("$a")
+done
+set -- "${_filtered2[@]}"
+
 # Pass remaining flags through verbatim (--paths, --adr-ref, --risk, --intent, --priority, etc.)
 cd "$REPO"
 
