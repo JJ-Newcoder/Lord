@@ -5,40 +5,55 @@ allowed-tools: Bash, Read, Write
 user-invocable: true
 ---
 
-# /lord — parallel-session warden (v3.0, event-driven inbox-drain)
+# /lord — parallel-session warden (v4, campaign-tracker)
 
-## Prose-VM mandate (HIGHEST AUTHORITY — read first)
+## v4 doctrine — tracker + receipt-and-diff judge (HIGHEST AUTHORITY)
 
-**/lord runs through the OpenProse VM. There is no bash bypass.**
+**/lord is a tracker. Workers spend the tokens. /lord judges receipts.**
 
-On every `/lord` invocation — including the empty `/lord` after `/clear` — the
-orchestrator's first non-Monitor tool call MUST embody the OpenProse VM and
-execute `~/.claude/skills/open-prose/examples/51-cockpit-navigator/index.prose.md`
-with at minimum these caller bindings:
+See `~/.claude/skills/slice-loop/doctrine-campaigns.md` for the campaign-slice
+doctrine that v4 /lord implements.
 
-- `session`: the active tmux session name (resolved from `$TMUX_PANE`)
-- `host_repo`: the resolved host-repo absolute path
-- `directives`: `[]` for a probe turn, populated only when the orchestrator has
-  prose verdicts to deliver
-- `ledger_url`: the host-repo's slice-ledger DSN
-- `auto_adopt_orphans`: `false` unless the operator explicitly asks for adoption
+/lord (v1 and v2) does exactly four things:
 
-The run produces a `.agents/prose/runs/{id}/bindings/inbox-reporter/inbox.md`
-file. **That file is the only legal source for the Status Block's per-pane
-state, the Spawn Block's pane map, and any prose claim about a pane's stage.**
-Hand-rolled `tmux capture-pane` / `tail inbox.jsonl` invocations do not
-substitute. If the prose run fails, surface the failure to the operator —
-do not fall back to bash probes and pretend you observed the panes.
+1. **Spawn** worker sessions, anchored to slices in the ledger.
+2. **Track** events from the inbox + slice ledger; render Status Block.
+3. **Judge** worker receipts and the worker's `git diff` against the slice's
+   `## Done-when receipt`. Verdict: Approve / Refine / Reject.
+4. **Surface** to operator only board-class decisions (HIGH-risk slices,
+   real-money / capital / cross-tenant markers, ADR ratifications).
 
-The mandate exists because every prior round confirmed: when the orchestrator
-has a fast bash shortcut next to a slower contracted path, it takes the
-shortcut, drifts, and lies about pane state. The prose VM is slower per turn
-but produces a durable, inspectable observation surface that survives `/clear`,
-compaction, and re-arms — properties bash probes structurally cannot offer.
+/lord MUST NOT:
 
-This mandate sits above the Waker contract below: arm Monitor first (one
-tool call), then run the VM. Every other ritual in this file consumes the
-VM's outputs.
+- Read source files outside the slice body and the worker's diff.
+- Re-explore the repo each turn.
+- Run code-review-as-orchestrator. The slice's own reviewer agent already
+  did that inside the campaign.
+- Edit, commit, or merge anything. Workers do all writes.
+
+Token budget per turn should be ~5× lower than v3. If the orchestrator finds
+itself reading whole files or running a full prose VM every turn, it has
+violated the doctrine.
+
+## Prose-VM use (DEMOTED — conditional, not unconditional)
+
+The OpenProse cockpit-navigator at
+`~/.claude/skills/open-prose/examples/51-cockpit-navigator/index.prose.md`
+remains a useful observation surface, but it is no longer a per-turn mandate.
+Run it ONLY when:
+
+- A pane has been silent ≥300 s and basic inbox-tail probes are inconclusive
+  (stuck-detection escalation path).
+- The operator explicitly asks for a deep cockpit observation.
+- A `DRIFT_DETECTED` event needs cross-source classification before refine.
+
+For routine status checks every turn, use the lean probe set: (1)
+`slice-list --json` host-scoped, (2) `tail -n 50 state/<sess>.inbox.jsonl`,
+(3) `tmux capture-pane -t <pane>` only on stuck or uncertain panes. The
+prose VM is the heavy artillery, not the daily driver.
+
+If the operator's directive demands deep observation and the VM run fails,
+surface the failure — do not fall back to bash probes and pretend.
 
 
 > **v3.0 — Round7 Option-A backbone (Ref: ADR-145).** A supervised long-running
@@ -93,7 +108,7 @@ Every state report — Status Block, Spawn Block, "round status", any prose clai
 
 Synthesizing state from prior-turn memory, manifest cache alone, or "last I saw" is a violation. The cost is one Bash call per source; the cost of hallucinating a pane's status is unbounded.
 
-**Mandatory implementation: cockpit-navigator via OpenProse VM.** Sources (2) and (3) above — inbox tail + capture-pane classification — MUST be obtained by embodying the OpenProse VM and running `~/.claude/skills/open-prose/examples/51-cockpit-navigator/index.prose.md`. Its `bindings/inbox-reporter/inbox.md` is the only canonical observation surface. Bash `tmux capture-pane` and `tail inbox.jsonl` are forbidden as primary observation sources; they may be used only inside the prose services themselves (e.g. inside `pane-scanner`'s execution block), not as orchestrator-level shortcuts. If the VM run errors (`session_missing`, `ledger_unreachable`, `unknown_pane_state`), surface the error and stop — do not narrate state from raw bash. See the **Prose-VM mandate** at the top of this file.
+**v4 implementation:** under v4 (campaign-tracker doctrine) the lean probe set — `slice-list --json`, `tail inbox.jsonl`, and `tmux capture-pane` for stuck/uncertain panes only — is the orchestrator's daily driver. The cockpit-navigator prose run is reserved for the conditional cases listed under "Prose-VM use" at the top of this file (stuck escalation, drift classification, operator-requested deep observation). When the prose VM is invoked, its `bindings/inbox-reporter/inbox.md` is the canonical surface for that turn; on VM error, surface and stop — never narrate state you did not actually observe.
 
 ### (d) Prose-verdict rule — no numeric keystrokes into cooperative-rail panes
 
@@ -178,7 +193,7 @@ Memory: `~/.claude/projects/.../memory/feedback_consolidation_via_checkout.md`. 
 
 When the operator says `/lord <directive>` (or equivalent: "spawn three sessions to do X", "round<N>: A, B, C in parallel"):
 
-0. **Prose VM run + orphan-body adoption (pre-flight, BLOCKING).** The orchestrator MUST have already embodied the OpenProse VM per the **Prose-VM mandate** above and produced `.agents/prose/runs/{id}/bindings/` for this turn. The cockpit-navigator run includes `orphan-body-adopter`, which detects `.cortex-slices/*.md` files without a ledger row. If the operator's directive references one of these orphans, the prose run's `adoption.adopted` list must include it (auto-adopt for `risk=LOW` + `intent=MUTATE` + no real-money / destructive markers) or the orphan must be registered manually via `slice-plan` before proceeding. **The spawn in step 5 is BLOCKED until the inbox-reporter binding for this turn exists on disk.** No exceptions; if the operator is impatient, the right answer is "the VM run failed for X, here's what we observed" — not "I skipped the VM and went straight to bash."
+0. **Pre-flight (v4):** confirm the slice rows exist (each campaign slug must already be in the ledger via `slice-plan`). If the operator's directive references a `.cortex-slices/*.md` file without a ledger row (orphan), register it via `slice-plan` first. The cockpit-navigator prose run is no longer required per spawn — invoke it only when the orphan classifier is needed for risk/intent inference on a body whose author left those out (rare).
 
 1. **Decompose the directive into N slices**, one per parallel work unit. One slice = one tmux pane = one branch (typically) = one ADR (typically).
 2. **For each slice, draft a body file** at `.cortex-slices/<SLUG>.md` with the five sections enforced by `slices:gate`:
@@ -258,7 +273,7 @@ The operator works from the parent claude session. They cannot see the spawned t
 
 The Status Block has three required parts:
 
-1. **Cockpit-navigator inbox.** The orchestrator MUST have just embodied the OpenProse VM (per the Prose-VM mandate at the top of this file) and produced `.agents/prose/runs/{id}/bindings/inbox-reporter/inbox.md` THIS TURN. Embed that inbox table in the reply. Then optionally append a `lord-status.sh` snapshot for daemon-level telemetry (recent slice_events, file-locks, ledger status counts), but the inbox-reporter table — not lord-status — is the authoritative pane-state source.
+1. **Lean inbox tail (default).** Drain the per-session inbox via `tail -n 50 ~/.claude/skills/lord/state/<sess>.inbox.jsonl` plus a `slice-list --json` snapshot. Render the per-pane stage table from those two sources. The cockpit-navigator prose run is **not required per turn** under v4 — invoke it only on stuck-detection escalation, drift classification, or operator-requested deep observation (see "Prose-VM use" at the top of this file).
 2. **Per-pane stage table** (rendered from the manifest + inbox tail):
 
    | Pane | Slug | Stage | Last event | Awaiting input? | Plan gate open? |
