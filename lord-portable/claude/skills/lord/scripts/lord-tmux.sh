@@ -101,7 +101,11 @@ case "$cmd" in
     set -- "${_filtered[@]}"
     [[ $# -ge 1 ]] || { echo "need at least one slug after flag-strip"; exit 2; }
     extract_next_prompt() {
-      awk '/^## Next prompt$/{flag=1;next} /^## Next-prompt skeleton$/{flag=1;next} /^## /{flag=0} flag' "$1"
+      # LORDFIX-OBS-002 #2: relax exact-match to prefix-match so qualified
+      # headings like "## Next prompt (orchestrator → next agent)" still
+      # extract. Awk-portable: match "## Next prompt" followed by end-of-line
+      # OR whitespace + arbitrary trailing content. Same for the skeleton variant.
+      awk '/^## Next prompt([ \t].*)?$/{flag=1;next} /^## Next-prompt skeleton([ \t].*)?$/{flag=1;next} /^## /{flag=0} flag' "$1"
     }
     # Enable pane titles on the host session (idempotent).
     tmux set-option -t "${host%%:*}" pane-border-status top >/dev/null 2>&1 || true
@@ -163,8 +167,27 @@ DIR
     for slug in "$@"; do
       body="$REPO/.cortex-slices/${slug}.md"
       [[ -f "$body" ]] || { echo "missing body: $body — skipping" >&2; continue; }
+      # LORDFIX-OBS-002 #1 (Trap-11 guard): refuse spawn when the slice body
+      # is uncommitted on the trunk. A worktree branched at HEAD does NOT
+      # see uncommitted parent-tree files; the spawned worker reports "body
+      # missing" correctly and re-designs from scratch (cost: ~15 min refine
+      # cycle + add/add merge conflicts at close). Fail loud here instead.
+      if ! git -C "$REPO" ls-files --error-unmatch ".cortex-slices/${slug}.md" >/dev/null 2>&1; then
+        echo "$slug: body untracked on $ROUND_TRUNK — commit before start-here (Trap-11)" >&2
+        echo "  fix: cd $REPO && git add .cortex-slices/${slug}.md && git commit -m 'docs(${slug}): author slice body'" >&2
+        continue
+      fi
+      if ! git -C "$REPO" diff --quiet HEAD -- ".cortex-slices/${slug}.md" 2>/dev/null; then
+        echo "$slug: body has uncommitted changes on $ROUND_TRUNK — commit before start-here (Trap-11)" >&2
+        echo "  fix: cd $REPO && git add .cortex-slices/${slug}.md && git commit -m 'docs(${slug}): refresh slice body'" >&2
+        continue
+      fi
       prompt="$(extract_next_prompt "$body")"
-      [[ -z "$prompt" ]] && { echo "$slug: no Next prompt section — skipping" >&2; continue; }
+      if [[ -z "$prompt" ]]; then
+        echo "$slug: no '## Next prompt' section in body — skipping (LORDFIX-OBS-002 #2)" >&2
+        echo "  fix: add a '## Next prompt' heading to .cortex-slices/${slug}.md whose body is the architect's launch directive" >&2
+        continue
+      fi
       title_line="$(awk '/^# /{sub(/^# +/,""); print; exit}' "$body")"
       # ROUND15-001: per-slice git worktree. Spawned panes operate on
       # slice/<slug> branch in .claude/worktrees/<slug>/, isolating staging
