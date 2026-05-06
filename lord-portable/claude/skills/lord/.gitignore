@@ -1,0 +1,15 @@
+# Runtime state — per-session artefacts, never canonical
+state/
+handoffs/
+
+# Backup snapshots from substrate fixes
+scripts/*.pre-*-fix
+scripts/*.pre-multitenant-fix
+*.archived
+*.archived-pre-receipts
+*.archive
+*.pre-substrate-commit
+.archive/
+
+# Violations log
+violations/
