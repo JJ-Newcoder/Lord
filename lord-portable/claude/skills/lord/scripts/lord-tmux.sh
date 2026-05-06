@@ -101,7 +101,7 @@ case "$cmd" in
     set -- "${_filtered[@]}"
     [[ $# -ge 1 ]] || { echo "need at least one slug after flag-strip"; exit 2; }
     extract_next_prompt() {
-      awk '/^## Next prompt$/{flag=1;next} /^## /{flag=0} flag' "$1"
+      awk '/^## Next prompt$/{flag=1;next} /^## Next-prompt skeleton$/{flag=1;next} /^## /{flag=0} flag' "$1"
     }
     # Enable pane titles on the host session (idempotent).
     tmux set-option -t "${host%%:*}" pane-border-status top >/dev/null 2>&1 || true
@@ -212,7 +212,7 @@ DIR
       # before claude launches; otherwise slice-event/claim/close fail silently
       # and env.receipt.json captures an empty $DATABASE_URL hash.
       tmux send-keys -t "$target" "[ -f .env ] && set -a && source .env 2>/dev/null && set +a; true" Enter
-      tmux send-keys -t "$target" "claude --settings ${SETTINGS} --permission-mode plan \"\$(cat $tmpf)\"" Enter
+      tmux send-keys -t "$target" "claude --settings ${SETTINGS} \"\$(cat $tmpf)\"" Enter
       printf 'PANE %s %s %s\n' "$slug" "$target" "$WT_DIR"
     done
     tmux select-layout -t "$host" tiled >/dev/null

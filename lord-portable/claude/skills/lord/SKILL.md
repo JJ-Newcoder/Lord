@@ -70,33 +70,26 @@ surface the failure — do not fall back to bash probes and pretend.
 
 ### (a) Boot step 0 — arm Monitor on every `/lord` invocation
 
-On every `/lord <directive>` (including the empty form `/lord` after `/clear` or compaction), the orchestrator's first tool call MUST be a `Monitor` arm against the inbox tail using the wide regex below:
+On every `/lord <directive>` (including the empty form `/lord` after `/clear` or compaction), the orchestrator's first tool call MUST be a `Monitor` arm against the single-file wakeups doorbell:
 
 ```
-tail -F ~/.claude/skills/lord/state/*.inbox.jsonl
+tail -F ~/.claude/skills/lord/state/orchestrator-wakeups.jsonl | grep --line-buffered -E '"event_type":"(PLAN_PRESENTED|DRIFT_DETECTED|CLOSED|LIFECYCLE_VIOLATION|STUCK_DETECTED|COMMIT_LANDED|STATUS_CHANGED)"'
 ```
 
-with regex (single string, applied per line):
-
-```
-PLAN_PRESENTED|DRIFT_DETECTED|CLOSED|LIFECYCLE_VIOLATION|STUCK_DETECTED|STATUS_CHANGED|COMMIT_LANDED|"awaiting_input":true|Halting\.|Awaiting orchestrator|Approve / Refine / Reject|Operator decision|"idle_seconds":(3[0-9]|[4-9][0-9]|[1-9][0-9]{2,})
-```
+Why single-file: BSD `tail -F` on macOS expands a glob ONCE at startup and never rescans the directory; per-session inbox files created after Monitor arms are silently dropped (LORDFIX-OBS-001 diagnosis, 2026-05-05). `orchestrator-wakeups.jsonl` always exists at daemon start, is append-only, and is populated for every wakeup-class event by `lord-daemon.ts`'s `emitWakeup` path — so it is immune to glob semantics. Each line carries top-level `event_type`, `slug`, and `session`; the orchestrator disambiguates from the line itself, then reads `state/<sess>.inbox.jsonl` on demand for full payload (doorbell + per-session inbox for context).
 
 Re-arm unconditionally — never trust prior-turn Monitor state. `/clear` and conversation compaction silently drop the channel; the only correctness guarantee is unconditional re-arm. If `Monitor` is unavailable (e.g. the harness has it deferred), surface that fact to the operator and fall back to `state/orchestrator-wakeups.jsonl` polling on each turn.
 
-### (b) Wide regex — what counts as a wake-up signal
+### (b) Wake-up signal classes
 
-The single regex above unifies five signal classes:
+The grep regex above matches the seven `event_type` values the daemon writes to `orchestrator-wakeups.jsonl` via `emitWakeup`:
 
-| Class | Tokens |
+| Class | event_type |
 |---|---|
 | Gate events | `PLAN_PRESENTED`, `DRIFT_DETECTED`, `CLOSED`, `LIFECYCLE_VIOLATION`, `STUCK_DETECTED` |
 | State changes | `STATUS_CHANGED`, `COMMIT_LANDED` |
-| Idle thresholds | `"idle_seconds":<n>` where n ≥ 30 |
-| Prose-halt patterns | `Halting.`, `Awaiting orchestrator`, `Approve / Refine / Reject`, `Operator decision` |
-| Formal flag | `"awaiting_input":true` |
 
-`LIFECYCLE_VIOLATION` is reserved; until ADR-145 ratifies the enum amendment, panes emit `DRIFT_DETECTED` with payload `reason=lifecycle_violation:*`. The regex catches both surfaces.
+`LIFECYCLE_VIOLATION` is reserved; until ADR-145 ratifies the enum amendment, panes emit `DRIFT_DETECTED` with payload `reason=lifecycle_violation:*`. The wakeups log captures both surfaces. Idle thresholds, prose-halt patterns, and `awaiting_input:true` payloads no longer need separate regex alternations — the daemon's `isWakeupEvent` predicate (`lord-daemon.ts:62–67`) routes `awaiting_input:true` events through `emitWakeup`, so they appear in the wakeups log under their canonical `event_type`. Per-session `state/<sess>.inbox.jsonl` files remain authoritative for payload bodies and are read on demand after a wake.
 
 ### (c) Probe-before-narrate — inference is forbidden
 
@@ -445,3 +438,9 @@ If a round is killed before terminal (operator says "stop", session crashes, etc
 - **Resumable** — if a session dies (Mac shutdown, network glitch), the slice is in the ledger; `slice-claim` re-acquires.
 - **Composable** — slices chain via `depends_on` in both the slice ledger and /lord's manifest.
 - **Auditable refinements + drift** — every Refine and drift event is recorded in the slice's CREATED-event payload via `slice-payload-set`. The audit lives next to the work.
+
+---
+
+## Doctrine cross-link
+
+> See `~/.claude/skills/lord/doctrine.md` for binding contracts (manifests, events, hooks, plan-gate semantics, Monitor wake-up contract, FILE_LOCK rails). v1 SKILL.md is a thin router over the shared doctrine.
