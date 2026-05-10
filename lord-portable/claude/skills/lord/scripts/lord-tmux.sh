@@ -68,20 +68,15 @@ case "$cmd" in
     . "$(dirname "$0")/lib/resolve-host-repo.sh"
     REPO="$(resolve_host_repo --session "${host%%:*}" "$@")" || exit $?
     echo "[lord-tmux start-here] host repo: $REPO" >&2
-    # substrate-8 fix: derive canonical DSN for this tenant from tenants.json
-    # keyed by REPO, with dsn_overrides taking precedence. Hard-fail if no
-    # match — there is no Excelerator fallback (LORD-001).
-    TENANTS_JSON="$HOME/.claude/skills/slice-loop/state/tenants.json"
-    LORD_CONFIG_JSON="$HOME/.claude/skills/lord/state/config.json"
-    DSN=""
-    if [[ -f "$LORD_CONFIG_JSON" ]]; then
-      DSN="$(jq -r --arg p "$REPO" '.dsn_overrides[$p] // empty' "$LORD_CONFIG_JSON" 2>/dev/null)"
-    fi
-    if [[ -z "$DSN" && -f "$TENANTS_JSON" ]]; then
-      DSN="$(jq -r --arg p "$REPO" '.tenants[] | select(.path == $p) | .db_dsn' "$TENANTS_JSON" 2>/dev/null)"
+    # ARTCO-V4-PROMOTE P0 #1: prefer resolve_ledger_dsn (path-independent
+    # ledger lookup) and fall back to per-host resolve_host_dsn for older
+    # operators whose config.json predates .ledger_dsn. Hard-fail if neither.
+    DSN="$(resolve_ledger_dsn 2>/dev/null || true)"
+    if [[ -z "$DSN" ]]; then
+      DSN="$(resolve_host_dsn "$REPO" 2>/dev/null || true)"
     fi
     if [[ -z "$DSN" || "$DSN" == "null" ]]; then
-      echo "[lord-tmux start-here] no DSN for host_repo=$REPO in tenants.json or dsn_overrides — refusing to spawn" >&2
+      echo "[lord-tmux start-here] no DSN: tried resolve_ledger_dsn, then resolve_host_dsn '$REPO' — refusing to spawn" >&2
       exit 1
     fi
     echo "[lord-tmux start-here] dsn: ${DSN%%@*}@…" >&2

@@ -142,3 +142,59 @@ resolve_host_dsn() {
   _lord_log "  2. \$LORD_HOST_DSN env (not set)"
   return 7
 }
+
+# resolve_warden_host [<args forwarded to resolve_host_repo>]
+#
+# Pure-filesystem resolution of the warden-host repo path. No DB lookup.
+# Thin alias over resolve_host_repo, kept distinct so v4 gate-2 / future
+# warden-only call-sites don't accidentally couple to ledger lookup.
+# Returns 7 on hard error.
+resolve_warden_host() {
+  resolve_host_repo "$@"
+}
+
+# resolve_ledger_dsn
+#
+# Echoes the slice-ledger DSN. The slice ledger is logically singleton per
+# operator (one Postgres holding the slices/slice_events tables). Decoupled
+# from warden-host: a v4 round whose warden file lives at experimental_root
+# still talks to the canonical artco ledger.
+#
+# Precedence (top wins):
+#   1. $LORD_LEDGER_DSN env
+#   2. config.json .ledger_dsn
+#   3. resolve_host_dsn against any known canonical artco repo path
+#   4. exit 7
+resolve_ledger_dsn() {
+  if [[ -n "${LORD_LEDGER_DSN:-}" ]]; then
+    printf '%s\n' "$LORD_LEDGER_DSN"
+    return 0
+  fi
+  if [[ -f "$_LORD_CONFIG_FILE" ]]; then
+    local cfg
+    cfg=$(jq -r '.ledger_dsn // empty' "$_LORD_CONFIG_FILE" 2>/dev/null || true)
+    if [[ -n "$cfg" && "$cfg" != "null" ]]; then
+      printf '%s\n' "$cfg"
+      return 0
+    fi
+  fi
+  local p dsn
+  for p in \
+    "/home/canon/code/Artificial_Company_augmented" \
+    "/Users/jonasjakstas/Desktop/Serverio/Artificial_Company_augmented"
+  do
+    if [[ -d "$p" ]]; then
+      dsn=$(resolve_host_dsn "$p" 2>/dev/null) || true
+      if [[ -n "$dsn" ]]; then
+        printf '%s\n' "$dsn"
+        return 0
+      fi
+    fi
+  done
+  _lord_log "could not resolve slice-ledger DSN. Checked:"
+  _lord_log "  1. \$LORD_LEDGER_DSN env (not set)"
+  _lord_log "  2. $_LORD_CONFIG_FILE .ledger_dsn (not set)"
+  _lord_log "  3. resolve_host_dsn against known artco repo paths (no match)"
+  _lord_log "Resolutions: export LORD_LEDGER_DSN, set .ledger_dsn in $_LORD_CONFIG_FILE, or ensure tenants.json/dsn_overrides has an artco entry."
+  return 7
+}

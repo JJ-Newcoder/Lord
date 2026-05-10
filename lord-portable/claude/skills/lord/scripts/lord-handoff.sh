@@ -36,7 +36,10 @@ MANIFEST="$STATE/${ROUND}.json"
 HOST_REPO_FROM_MANIFEST=$(jq -r '.host_repo // empty' "$MANIFEST" 2>/dev/null || true)
 if [[ -n "$HOST_REPO_FROM_MANIFEST" ]]; then
   REPO="$HOST_REPO_FROM_MANIFEST"
-  DATABASE_URL="${DATABASE_URL:-$(resolve_host_dsn "$REPO")}"
+  # ARTCO-V4-PROMOTE P0 #1: handoff queries slice_events (the ledger),
+  # so prefer resolve_ledger_dsn (path-independent). Fall back to per-host
+  # lookup for environments that haven't configured .ledger_dsn yet.
+  DATABASE_URL="${DATABASE_URL:-$(resolve_ledger_dsn 2>/dev/null || resolve_host_dsn "$REPO")}"
 else
   REPO="$HOME/Desktop/Serverio/Excelerator"
   DATABASE_URL="${DATABASE_URL:-$(resolve_host_dsn "$REPO" --legacy-excelerator)}"
