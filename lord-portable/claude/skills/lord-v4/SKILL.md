@@ -84,7 +84,7 @@ Before embodying the OpenProse VM:
      a. `<host_repo>/.agents/prose/src/warden-v4.prose.md` — bind
         `warden_kind="canonical"`, `warden_path` to this file.
      b. `<experimental_root>/.agents/prose/src/warden.prose.md` where
-        `<experimental_root> = ~/Desktop/Serverio/artco-experimental` — bind
+        `<experimental_root> = ~/code/artco-experimental` — bind
         `warden_kind="experimental"`, override `host_repo` to
         `<experimental_root>`, bind `warden_path` to this file.
    If neither file is readable, STOP with:
@@ -205,6 +205,11 @@ exist or to be executable.
 | 7 | `<envelope>/receipts/session/handoff-<ts>.json` | session(handoff) | terminal | written inline (Trap-9) |
 | 8 | `<envelope>/receipts/wake/<event_id>.json` | probe | per drained event | |
 | 9 | `<envelope>/receipts/verdict/<slug>-<ts>.json` | judge | per PLAN_PRESENTED | **D8** records `temporal_workflow_id` |
+| 10 | `<envelope>/receipts/worker/{start,ready,drain}-<ts>.json` | worker | per lifecycle phase | P1 #5 closure |
+| 11 | `<envelope>/receipts/author/<basename>-<ts>.json` | author | per TS file written | P0 #4 compile guard |
+| 12 | `<envelope>/receipts/auto-track/<kind>-<ts>.json` | auto-tracker | every event kind (D6) | spawn + wake + verdict + handoff |
+| 13 | `<envelope>/receipts/temporal/<workflow_id>.history.json` | temporal | terminal | full event history (D5 replay source) |
+| 14 | `<envelope>/receipts/replay/<round_id>.json` | replay | terminal | D5 deterministic-replay score (target 1.0) |
 
 ## Determinism contract (BINDING — D1..D8)
 
