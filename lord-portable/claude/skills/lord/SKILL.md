@@ -7,6 +7,46 @@ user-invocable: true
 
 # /lord — parallel-session warden (v4, campaign-tracker)
 
+## Version router (HIGHEST AUTHORITY — runs first, before any other ritual)
+
+The harness routes `/lord <args>` to this v1 skill regardless of the first
+token. If the operator's intent is a higher-generation lord (`/lord v2 …`,
+`/lord v3 …`, `/lord v4 …`), this skill's only job is to re-dispatch to
+that skill before any v1 boot ritual fires.
+
+**Router contract (BINDING).** The orchestrator's first action on entry
+to this skill is to inspect `ARGUMENTS`. Match the leading token
+(whitespace-trimmed; case-insensitive):
+
+| Leading token | Action | Remainder semantics |
+|---|---|---|
+| `v2` (followed by space, hyphen, or end) | Invoke skill `lord-v2` with the remainder as args. | passed verbatim |
+| `v3` (followed by space, hyphen, or end) | Invoke skill `lord-v3` with the remainder as args. | passed verbatim |
+| `v4` (followed by space, hyphen, or end) | Invoke skill `lord-v4` with the remainder as args. | passed verbatim |
+| anything else (including empty) | Continue with the v1 boot ritual below. | — |
+
+The router does NOT spawn panes, drain inboxes, render Status Blocks, or
+arm Monitor when it re-dispatches — those rituals belong to the v1 boot
+path only. The re-dispatched skill owns the entire turn.
+
+**Why this rule exists.** Every operator who types `/lord v4 …` expects
+v4 semantics. The harness's slash-command dispatcher does not parse the
+trailing version token, so the routing must happen inside this skill.
+Without this clause, `/lord v4 run <slug>` falls into the v1 boot ritual
+and tries to spawn tmux panes against a v4 directive, which is always
+wrong.
+
+**Hyphen aliases.** The canonical-hyphen forms (`/lord-v2`, `/lord-v3`,
+`/lord-v4`) bypass this router entirely; the harness routes them
+directly to their respective skills. The router exists so that the
+space form works too.
+
+This clause precedes every other authority block below, including the v4
+doctrine clause. If `ARGUMENTS` matches a higher version, do NOT read
+past this section in the current turn.
+
+---
+
 ## v4 doctrine — tracker + receipt-and-diff judge (HIGHEST AUTHORITY)
 
 **/lord is a tracker. Workers spend the tokens. /lord judges receipts.**
