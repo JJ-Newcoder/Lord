@@ -66,9 +66,9 @@ Before embodying the OpenProse VM:
 
    …and STOP. No VM embodiment, no side effects.
 4. **If present**, verify the untouched-source invariant (R3):
-   - `git -C ~/Desktop/Serverio/lord-source status --porcelain` → must be empty.
-   - `git -C ~/Desktop/Serverio/slice-loop-source status --porcelain` → must be empty.
-   - `git -C ~/Desktop/Serverio/openprose-source status --porcelain` (if present and a git repo) → must be empty.
+   - `git -C ~/code/lord-source status --porcelain` → must be empty.
+   - `git -C ~/code/slice-loop-source status --porcelain` → must be empty.
+   - `git -C ~/code/openprose-source status --porcelain` (if present and a git repo) → must be empty.
 
    If any check fails, STOP and report the dirty path. Do not embody.
    Reproducible-from-clean-clone is non-negotiable.

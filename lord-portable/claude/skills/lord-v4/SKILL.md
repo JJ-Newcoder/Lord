@@ -72,9 +72,9 @@ to `host_repo` for the run. If both exist, the canonical path wins
 Before embodying the OpenProse VM:
 
 1. **R3 invariant.** As v3:
-   - `git -C ~/Desktop/Serverio/lord-source status --porcelain` empty.
-   - `git -C ~/Desktop/Serverio/slice-loop-source status --porcelain` empty.
-   - `git -C ~/Desktop/Serverio/openprose-source status --porcelain` empty
+   - `git -C ~/code/lord-source status --porcelain` empty.
+   - `git -C ~/code/slice-loop-source status --porcelain` empty.
+   - `git -C ~/code/openprose-source status --porcelain` empty
      (skip if path is not a git repo or absent).
    Any failure → STOP, report dirty path. Do not embody.
 
