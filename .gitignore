@@ -1,0 +1,6 @@
+node_modules/
+runs/*/sources/
+runs/*/workspace/
+*.log
+.env
+.env.local

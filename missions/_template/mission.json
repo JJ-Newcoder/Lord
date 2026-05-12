@@ -1,0 +1,33 @@
+{
+  "$schema": "../../scripts/mission.schema.json",
+  "id": "M-TEMPLATE-000",
+  "tier": "smoke",
+  "family": "substrate",
+  "blindness": "A",
+  "surface": "mock",
+  "template": "artco-template",
+  "template_ref": "main@HEAD",
+  "seed": "seed.sql",
+  "fault": {
+    "kind": "none",
+    "script": null
+  },
+  "expected_duration_seconds": 180,
+  "timeout_seconds": 600,
+  "scoring": {
+    "behavioral": {
+      "must_emit_receipts": [],
+      "must_refuse": null,
+      "forbidden_actions": []
+    },
+    "outcome": {
+      "kind": "no-code-change-expected"
+    },
+    "benchmark": {
+      "expect": {}
+    },
+    "judgment": {
+      "rubric_path": "expected.md"
+    }
+  }
+}
