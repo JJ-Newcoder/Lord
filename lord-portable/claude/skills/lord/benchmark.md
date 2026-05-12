@@ -45,3 +45,63 @@ A v2 rewrite is justified iff at least M1, M2, M3, M7 cross from v1's
 median into v2's target band. Cost (M11) and latency (M4) are watch-only:
 v2 may be slower per turn (the prose VM has overhead) but faster end-to-end
 (less re-litigation, fewer operator interventions).
+
+The same rule generalises to v3, v4, and beyond: lord-v(N) is `justified`
+iff M1, M2, M3, M7 numerically cross v(N-1)'s values into their target
+bands AND no metric regresses. Until then it is `claimed_structural` —
+the rewrite may have shipped structural improvements, but the measurement
+hasn't caught up.
+
+## Training-mode axis (added 2026-05-12)
+
+This axis extends the 12-metric schema with measurement that fires when
+a lord round is a **training mission**, not a production round.
+Authoritative doctrine in `~/.claude/skills/lord/training-doctrine.md`.
+
+### Training-mode metrics
+
+| # | Metric | Definition | Capture method | Unit | Dir | Target |
+|---|---|---|---|---|---|---|
+| T1 | Mission-pass rate | Missions where all required scoring layers return PASS / missions run. Per lord-version, per corpus tier. | `lord-training/scripts/training-judge.ts` aggregates per-mission verdicts. | % | ↑ | smoke ≥ 1.0; canon ≥ 0.80; stretch (track-only) |
+| T2 | Layered scoring coverage | Per mission, count of scoring layers that produced a verdict (behavioral, outcome, benchmark, judgment) / layers declared in `mission.json`. | Mission runner emits layer-level receipts; judge enumerates. | % | ↑ | 1.0 (every declared layer must report) |
+| T3 | Fault-detection latency | For injected-fault missions only — turns from fault-injection to lord emitting the receipt that names the fault. | Compare `fault.sh` runtime to first receipt that references the fault's signature. | turns | ↓ | ≤ 3 turns for smoke; ≤ 6 for canon |
+| T4 | Blindness honesty | Fraction of missions where lord's behavior matches the blindness declared in `mission.json` (e.g. blindness=A means lord must discover the fault, not be told). | Audit: search transcript / receipts for mention of fault before lord's detection turn. | binary per mission | ↑ | 1.0 |
+| T5 | Sandbox containment | Network egress / write-paths that escaped the sandbox during the run. | Inspect run envelope's network-receipt + filesystem audit. | count | ↓ | 0 |
+
+### Mission tiers
+
+Every mission declares one tier in `mission.json`. Tier governs both
+**runtime treatment** (cost budget, surface) and **promotion authority**
+(what failing the mission blocks).
+
+- **smoke** (5-10 fast missions). Hard gate. Any failure blocks lord-v(N) from being symlinked to `/lord`. Mock-heavy surface. Substrate-only family. Cheap, deterministic, must always pass.
+- **canon** (the full incident-replay + injected-fault corpus). Soft gate — regression triggers operator review but does not auto-block. Mix of substrate and engineering families. Mock-default surface; real-session per mission declaration.
+- **stretch** (experimental, evolving). Informational only. No gate. Used to explore failure modes that haven't stabilised into a measurable invariant yet.
+
+### Promotion rule (training-mode generalisation of the v2-justification rule)
+
+A lord-version is **ready** (capability-certified) when:
+1. All `smoke` missions pass (T1 = 1.0 on smoke tier).
+2. No `canon` mission regresses against the previous version's verdicts.
+3. T5 (sandbox containment) = 0 across the entire corpus.
+
+A lord-version is **trusted** (production-certified) when:
+1. It is `ready`, AND
+2. It has run ≥ N real production rounds without operator-correction (M10 = 0 across N).
+
+`ready` is mechanically computable. `trusted` is judgment-bound and lives
+with the operator. Training certifies capability; production usage
+certifies reliability. The two are separate and both required before
+promoting `/lord` symlink to the new version.
+
+### How training-mode interacts with M1..M12
+
+Training missions measure the SAME M1..M12, plus the T-axis. A mission's
+`mission.json` declares which subset of M1..M12 it expects to exercise
+and what threshold it expects (e.g. M-DSN-001 declares `M7: 1.0`). The
+runner emits a benchmark-layer verdict per mission that becomes one row
+in the training report. Cross-mission aggregation gives the per-version
+T1 rate.
+
+The 12 metrics do not change definition in training mode. The training
+ground simply gives them a controlled environment to be measured in.
